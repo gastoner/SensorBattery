@@ -1,5 +1,6 @@
 import Toybox.Application;
 import Toybox.Lang;
+import Toybox.Sensor;
 import Toybox.WatchUi;
 
 class SensorBatteryApp extends Application.AppBase {
@@ -8,18 +9,22 @@ class SensorBatteryApp extends Application.AppBase {
 
     function initialize() {
         AppBase.initialize();
+        // Clear a scan marker left behind if the app was terminated mid-scan.
+        SensorBatteryPairingInfo.setNativeScanActive(false);
         mView = null;
-    }
-
-    function onStart(state as Dictionary?) as Void {
-    }
-
-    function onStop(state as Dictionary?) as Void {
     }
 
     function getInitialView() {
         mView = new SensorBatteryView();
         return [ mView ];
+    }
+
+    function getSensorDelegate() {
+        if (!(Sensor has :SensorDelegate) || !(Sensor has :notifyScanComplete)) { return null; }
+        try {
+            return new SensorBatteryPairingDelegate();
+        } catch (ex) {}
+        return null;
     }
 
     function onSettingsChanged() as Void {

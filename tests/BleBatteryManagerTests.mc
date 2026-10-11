@@ -2,9 +2,23 @@ import Toybox.BluetoothLowEnergy;
 import Toybox.Lang;
 import Toybox.Test;
 
+// Shared across manager instances to simulate Application Storage. This tests
+// manager handoff/reload logic; Garmin's ScanResult serialization still needs
+// native integration verification.
+module BleManagerTestStore {
+    var records as Array<Lang.Dictionary?> = [null, null, null] as Array<Lang.Dictionary?>;
+    var preserveNextInitialize = false;
+    function reset() as Void { records = [null, null, null] as Array<Lang.Dictionary?>; }
+}
+
 (:test)
 class BleManagerProbe extends BleBatteryManager {
     function initialize(di2 as Boolean, hrm as Boolean, pm as Boolean) {
+        if (BleManagerTestStore.preserveNextInitialize) {
+            BleManagerTestStore.preserveNextInitialize = false;
+        } else {
+            BleManagerTestStore.reset();
+        }
         BleBatteryManager.initialize(di2, hrm, pm);
     }
     var attempts = 0;
@@ -12,6 +26,32 @@ class BleManagerProbe extends BleBatteryManager {
     var gone = false;
     var succeeds = false;
     var paired = null;
+    var lastResult = null;
+    var nativeSelection = false;
+    protected function nativeSensorSelectionSupported() as Boolean { return nativeSelection; }
+    (:typecheck(false))
+    protected function loadSelectionRecord(slot as Number) as Lang.Dictionary? {
+        return BleManagerTestStore.records[slot];
+    }
+    (:typecheck(false))
+    protected function saveSelectionRecord(slot as Number, result as BluetoothLowEnergy.ScanResult,
+            name as String, security as Number) as Boolean {
+        BleManagerTestStore.records[slot] = {
+            "version" => 2, "result" => result, "name" => name, "security" => security
+        };
+        return true;
+    }
+    (:typecheck(false))
+    protected function updateSelectionSecurity(slot as Number, security as Number) as Boolean {
+        var record = BleManagerTestStore.records[slot];
+        if (record == null) { return false; }
+        record["security"] = security;
+        return true;
+    }
+    function clearSelectionRecord(slot as Number) as Boolean {
+        BleManagerTestStore.records[slot] = null;
+        return true;
+    }
     function step(count as Number) as Void {
         for (var i = 0; i < count; i++) { computeTick(); }
     }
@@ -21,7 +61,7 @@ class BleManagerProbe extends BleBatteryManager {
     }
     function pair() as Void { processPendingPair(); }
     (:typecheck(false))
-    function failedRead() as Void { onCharRead(null, BluetoothLowEnergy.STATUS_READ_FAIL, null); }
+    function failedRead() as Void { onCharacteristicRead(null, BluetoothLowEnergy.STATUS_READ_FAIL, null); }
     (:typecheck(false))
     protected function isSignalTypeCandidate(slot as Number, result as BluetoothLowEnergy.ScanResult) as Boolean {
         return result.getCategory() == slot;
@@ -29,6 +69,7 @@ class BleManagerProbe extends BleBatteryManager {
     (:typecheck(false))
     protected function pairScanResult(result as BluetoothLowEnergy.ScanResult) as BluetoothLowEnergy.Device? {
         attempts++;
+        lastResult = result;
         lastName = result.getDeviceName();
         if (gone) { throw new BleCandidateGone(); }
         if (!succeeds) { return null; }
@@ -37,9 +78,55 @@ class BleManagerProbe extends BleBatteryManager {
     }
     (:typecheck(false))
     function connection(state as BluetoothLowEnergy.ConnectionState) as Void {
-        onConnectionChanged(paired, state);
+        onConnectedStateChanged(paired, state);
     }
 
+    (:typecheck(false))
+    function select(slot as Number, result, label as String) as Void {
+        setSelectedSensor(slot, result, label);
+    }
+
+    (:typecheck(false))
+    function selected(slot as Number, result) as Boolean {
+        return matchesSelectedSensor(slot, result);
+    }
+
+    function fallback(slot as Number) as Boolean { return isFallbackAttempt(slot); }
+    (:typecheck(false))
+    function encryptionFailed(device) as Void { onEncryptionStatus(device, BluetoothLowEnergy.STATUS_ENCRYPTION_BOND_FAIL); }
+    function blocksUnsecuredSelection(slot as Number) as Boolean { return rejectsSelectedFallback(slot); }
+    function selectionPrompt(slot as Number) as String { return getSelectionPrompt(slot); }
+
+}
+
+(:test)
+function bleSelectionsReloadAcrossManagerInstances(logger as Test.Logger) as Boolean {
+    BleManagerTestStore.reset();
+    var di2 = new BleScanFixture(0, "Shimano", -40);
+    var hrm = new BleScanFixture(1, "Garmin HRM", -40);
+    var pm = new BleScanFixture(2, "Assioma", -40);
+    var first = new BleManagerProbe(true, true, true);
+    first.select(0, di2, "Shimano");
+    first.select(1, hrm, "Garmin HRM");
+    first.select(2, pm, "Assioma");
+    first.stop();
+
+    BleManagerTestStore.preserveNextInitialize = true;
+    var restarted = new BleManagerProbe(true, true, true);
+    restarted.nativeSelection = true;
+    Test.assert(restarted.selected(0, di2));
+    Test.assert(restarted.selected(1, hrm));
+    Test.assert(restarted.selected(2, pm));
+    Test.assertEqual(restarted.getSelectedSensorName(1), "Garmin HRM");
+    var fresh = new BleScanFixture(1, "Garmin HRM", -30);
+    fresh.setIdentity(hrm.getIdentity());
+    restarted.scan(1, [new BleScanFixture(1, "Nearby HRM", -5), fresh]);
+    restarted.pair();
+    Test.assert(restarted.lastResult == fresh);
+    Test.assert(restarted.lastResult != hrm);
+    restarted.stop();
+    BleManagerTestStore.reset();
+    return true;
 }
 
 (:test)
@@ -74,12 +161,133 @@ class BleScanFixture {
     var category;
     var name;
     var rssi;
+    var identity = 0;
     function initialize(slot as Number, label as String, strength as Number) {
         category = slot; name = label; rssi = strength;
     }
     function getCategory() as Number { return category; }
     function getDeviceName() as String { return name; }
     function getRssi() as Number { return rssi; }
+    function setIdentity(value as Number) as Void { identity = value; }
+    function getIdentity() as Number { return identity; }
+    (:typecheck(false))
+    function isSameDevice(other as BluetoothLowEnergy.ScanResult) as Boolean {
+        if (other != null && other has :getIdentity && identity > 0 && other.getIdentity() > 0) {
+            return identity == other.getIdentity();
+        }
+        return other != null && other.getDeviceName().equals(name);
+    }
+}
+
+(:test)
+function bleSettingsUpdateKeepsEnabledHrmAndAddsPm(logger as Test.Logger) as Boolean {
+    var mgr = new BleManagerProbe(false, true, false);
+    mgr.configure(false, true, true);
+    mgr.step(45);
+    Test.assertEqual(mgr.getPhaseString(), "H>P");
+    mgr.step(3);
+    Test.assertEqual(mgr.getPhaseString(), "PM");
+    mgr.stop();
+    mgr.stop();
+    return true;
+}
+
+(:test)
+function bleDisablingCurrentSlotDropsPendingPair(logger as Test.Logger) as Boolean {
+    var mgr = new BleManagerProbe(false, true, false);
+    mgr.scan(1, [new BleScanFixture(1, "Pending strap", -20)]);
+    mgr.configure(false, false, true);
+    mgr.pair();
+    Test.assertEqual(mgr.attempts, 0);
+    mgr.stop();
+    return true;
+}
+
+(:test)
+function bleSelectedIdentityDisambiguatesDuplicateNames(logger as Test.Logger) as Boolean {
+    var mgr = new BleManagerProbe(false, true, false);
+    var selected = new BleScanFixture(1, "Same name", -40);
+    selected.setIdentity(1001);
+    var differentDevice = new BleScanFixture(1, "Same name", -20);
+    differentDevice.setIdentity(1002);
+    mgr.select(1, selected, "Same name");
+    Test.assert(mgr.selected(1, selected));
+    Test.assert(!mgr.selected(1, differentDevice));
+    mgr.stop();
+    return true;
+}
+
+(:test)
+function bleSelectedSensorWinsAndDoesNotAcceptAnotherAdvertisement(logger as Test.Logger) as Boolean {
+    var mgr = new BleManagerProbe(false, true, false);
+    var selected = new BleScanFixture(1, "Preferred strap", -80);
+    mgr.select(1, selected, "Preferred strap");
+    mgr.scan(1, [new BleScanFixture(1, "Nearby strap", -10), selected]);
+    Test.assert(mgr.selected(1, selected));
+    Test.assert(!mgr.selected(1, new BleScanFixture(1, "Nearby strap", -10)));
+    mgr.pair();
+    Test.assertEqual(mgr.lastName, "Preferred strap");
+    mgr.stop();
+    return true;
+}
+
+(:test)
+function bleSelectedSensorFallsBackAfterOneSampleWindow(logger as Test.Logger) as Boolean {
+    var mgr = new BleManagerProbe(false, true, false);
+    mgr.select(1, new BleScanFixture(1, "Preferred strap", -50), "Preferred strap");
+    mgr.step(44);
+    Test.assert(!mgr.fallback(1));
+    mgr.step(1);
+    Test.assert(mgr.fallback(1));
+    mgr.step(2);
+    Test.assertEqual(mgr.getPhaseString(), "HRM");
+    mgr.step(44);
+    Test.assertEqual(mgr.getPhaseString(), "HRM");
+    mgr.step(1);
+    Test.assertEqual(mgr.getPhaseString(), "HRM");
+    mgr.step(1);
+    Test.assertEqual(mgr.getPhaseString(), "H>P");
+    mgr.stop();
+    return true;
+}
+
+(:test)
+function bleFailedBondCanKeepAnOpenReadPath(logger as Test.Logger) as Boolean {
+    var mgr = new BleManagerProbe(false, true, false);
+    var selected = new BleScanFixture(1, "Secure strap", -40);
+    mgr.select(1, selected, "Secure strap");
+    mgr.succeeds = true;
+    mgr.scan(1, [selected]);
+    mgr.pair();
+    mgr.connection(BluetoothLowEnergy.CONNECTION_STATE_CONNECTED);
+    mgr.encryptionFailed(mgr.paired);
+    Test.assert(!mgr.blocksUnsecuredSelection(1));
+    mgr.stop();
+    return true;
+}
+
+(:test)
+function bleNativePickerRequiresSelectionAndNeverFallsBack(logger as Test.Logger) as Boolean {
+    var mgr = new BleManagerProbe(false, true, false);
+    mgr.nativeSelection = true;
+    mgr.step(100);
+    Test.assertEqual(mgr.attempts, 0);
+    Test.assertEqual(mgr.selectionPrompt(1), "Select BLE sensor");
+    Test.assert(!mgr.fallback(1));
+    mgr.stop();
+    return true;
+}
+
+(:test)
+function bleSelectedNativeSensorExpiresWithoutFallback(logger as Test.Logger) as Boolean {
+    var mgr = new BleManagerProbe(false, true, false);
+    mgr.nativeSelection = true;
+    mgr.select(1, new BleScanFixture(1, "Selected HRM", -50), "Selected HRM");
+    mgr.step(46);
+    Test.assert(!mgr.fallback(1));
+    Test.assertEqual(mgr.selectionPrompt(1), "");
+    mgr.stop();
+    return true;
 }
 
 (:test)
@@ -248,7 +456,7 @@ function bleRefreshesPendingResultFromLatestBatch(logger as Test.Logger) as Bool
 function bleScanStopDiscardsPendingNativeResult(logger as Test.Logger) as Boolean {
     var mgr = new BleManagerProbe(false, true, false);
     mgr.scan(1, [new BleScanFixture(1, "Sensor", -20)]);
-    mgr.onScanChanged(BluetoothLowEnergy.SCAN_STATE_OFF, BluetoothLowEnergy.STATUS_SUCCESS);
+    mgr.onScanStateChange(BluetoothLowEnergy.SCAN_STATE_OFF, BluetoothLowEnergy.STATUS_SUCCESS);
     mgr.pair();
     Test.assertEqual(mgr.attempts, 0);
     mgr.stop();

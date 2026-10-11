@@ -1,6 +1,5 @@
 <strings>
     <string id="AppName">Sensors Battery</string>
-    <string id="titleText">Title text</string>
     <string id="showPmBattery">Show Power Meter</string>
     <string id="showShiftingBattery">Show Shifter Battery</string>
     <string id="showVaria">Show Rear Light</string>
@@ -12,7 +11,7 @@
     <string id="showSpeed">Show Speed Sensor</string>
     <string id="showDeviceBattery">Show Device Battery</string>
     <string id="textZoom">Text Size</string>
-    <string id="rescanSensors">Rescan BLE Sensors</string>
+    <string id="rescanSensors">Rescan and Forget BLE Sensors</string>
     <string id="debugMode">Debug Mode (raw sensor data)</string>
     <string id="pmPosition">PM Position</string>
     <string id="shifterPosition">Shifter Position</string>
