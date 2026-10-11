@@ -58,12 +58,17 @@ Each sensor type has a user-configurable position (1–8). Rows are sorted by `p
 |----------------|------------|-------|
 | `BATT_STATUS_NEW` | 100% | Dark green |
 | `BATT_STATUS_GOOD` | 75% | Dark green |
-| `BATT_STATUS_OK` | 50% | Yellow |
+| `BATT_STATUS_OK` | 50% | Dark green |
 | `BATT_STATUS_LOW` | 25% | Orange |
 | `BATT_STATUS_CRITICAL` | 10% | Red |
 | `BATT_STATUS_INVALID` | `--` | Light gray |
 
-BLE Di2 percent (when ANT shifting unavailable) maps roughly: ≤5% critical, ≤20% low, ≤50% ok, else good.
+ANT statuses convert to their estimated percentages first. All normal ANT and BLE battery rows use the same color bands: 50–100% dark green, 25–49% orange, and 0–24% red; unknown values are light gray. Di2 uses its exact BLE percentage for color when ANT shifting data is unavailable. Debug rows keep their diagnostic colors.
+
+The percentage conversion for ANT status values is integer-valued (`NEW` 100,
+`GOOD` 75, `OK` 50, `LOW` 25, `CRITICAL` 10, invalid -1). BLE percentages
+remain exact integers for color selection; native fractional battery values and
+voltage readings retain their floating-point values.
 
 ### Font ladder
 
@@ -181,6 +186,14 @@ interval before starting another retry cycle.
 ---
 
 ## BLE phase state machine
+
+### Native sensor selection and bonding
+
+On devices with native Connect IQ sensor selection, `SensorBatteryApp.getSensorDelegate()` provides the Garmin sensor-picker integration. The picker scans for HRM (`0x180D`), Cycling Power (`0x1818`) and Shimano Di2 advertisements, reports each sensor once with a Sensor Battery label, and keeps scanning for 10 seconds after the first result so all active categories can be offered together. If a HRM or Assioma/Favero advertisement omits its standard service UUID, the picker can also classify the explicit advertised name. During sampling, an exact match to the selected BLE identity is accepted even if the fresh advertisement omits that service UUID. Advertisement callbacks check the time budget; a scan with no callbacks must be stopped by Garmin. Data fields cannot use Toybox.Timer, and the headless picker has no compute heartbeat. Selecting a result stores its category, BLE scan identity, raw advertised name and security state in Application Storage. The pairing and removal callbacks derive the category from documented SensorInfo fields and the raw name from its ScanResult, without requiring custom keys in SensorInfo.data. The native pairing callback does not connect; the normal battery sample establishes the BLE connection later. On these devices, no selection means no BLE connection attempt. Available ANT+ battery readings remain visible, including power-meter readings; the display says “Select BLE sensor” only when no usable reading is available.
+
+During a selected sensor's 45-tick sample window, the manager only accepts a fresh advertisement matching the stored selection. A newly selected sensor gets one secure pairing/bonding attempt when supported; existing selections reuse a saved bond or remembered open connection without prompting for enrollment again. Bonding failure does not prevent an ordinary Battery Service read when security permits. If the selected sensor does not respond, the manager disconnects, keeps the last successful battery value and its source, and retries the same selection on the next normal refresh. It does not run discovery fallback on native-picker devices. Turning on **Rescan and Forget BLE Sensors** clears all Sensor Battery selection/security records and attempts to unpair bonded BLE devices available through `getPairedDevices()`, then refreshes discovery. Garmin documents removal from the paired-device store but does not promise that the operation erases system security keys. Forgetting one native Sensor Battery entry clears only its matching app selection.
+
+Older devices retain the existing scan, matching and fallback path. Picker and bonding capabilities are checked independently. Bond-key retention across `unpairDevice()` and behavior across device restart require hardware validation because the API documentation does not specify those details.
 
 When multiple slots need a sample, the manager prioritizes HRM, then PM, then Di2:
 
@@ -323,10 +336,12 @@ Only a non-null device enters pairing state; a disconnect releases that slot.
 
 ### Signal fallback rules
 
-HRM/PM use the old service-compatible strongest-signal fallback immediately when
-no name contains a candidate ANT ID. Neither activity heart-rate data nor an ANT
-power connection flag is required. Di2 retains its Shimano filtering and serial
-verification.
+On legacy devices without the native picker, HRM/PM use the old
+service-compatible strongest-signal fallback when no name contains a candidate
+ANT ID. Neither activity heart-rate data nor an ANT power connection flag is
+required. Legacy Di2 discovery retains Shimano filtering and serial verification.
+Explicitly selected Di2 uses the selected BLE identity directly; its BLE serial
+does not need to equal an ANT device number or component serial.
 
 ### HRM live targeting
 
@@ -338,9 +353,10 @@ IDs to disambiguate multiple straps. This prioritizes identity matches; it does 
 
 The battery percentage and its source name are cached together only after a successful
 BLE read. When an ANT-ID match exists, the name is the Garmin name associated with that
-matched ANT ID; otherwise it is the selected BLE-advertised name. Failed scans, pairing
-attempts, and reads do not relabel a cached battery. Di2 discovery, Shimano filtering,
-serial verification, and naming behavior are unchanged.
+matched ANT ID; otherwise the name is the actual BLE-advertised source. Failed scans,
+pairing attempts, and reads do not relabel a cached battery. Debug output keeps ANT
+IDs and observed BLE serials separate; `P:` always refers to the BLE advertisement
+that was actually attempted.
 
 ---
 
@@ -380,7 +396,7 @@ BLE names like `HRM-Dual:014117` are matched against ANT IDs (e.g. `1014117`) by
 5. On match: persist serial to `Storage` key `bleDi2Serial`
 6. Rejected probes stored in `mDi2RejectedScans` (max 10)
 
-Di2 does **not** pair on MAC address (unreliable on Edge 530).
+Legacy Di2 discovery uses fresh scan results and verifies the device by ANT identity or Device Info serial. A picker-selected Di2 is accepted by matching the saved BLE scan identity, regardless of serial formatting. Legacy stored MAC addresses are ignored and removed during identity cleanup.
 
 ---
 
@@ -390,7 +406,6 @@ Defined in `resources/settings/settings.xml`, defaults in `resources/settings/pr
 
 | Setting | Type | Default | Effect |
 |---------|------|---------|--------|
-| `titleText` | string | "Battery" | Header text |
 | `showPmBattery` | bool | true | PM row + BLE PM slot |
 | `showShiftingBattery` | bool | true | Shift row + BLE Di2 slot |
 | `showVaria` | bool | true | Rear light row |
@@ -402,9 +417,32 @@ Defined in `resources/settings/settings.xml`, defaults in `resources/settings/pr
 | `showSpeed` | bool | true | Speed row |
 | `showDeviceBattery` | bool | true | Device battery row |
 | `textZoom` | -2…2 | 0 | Font ladder offset |
-| `rescanSensors` | bool | false | Clear BLE storage + re-feed identities |
+| `rescanSensors` | bool | false | Clear app BLE selections, attempt to unpair bonded devices visible to the app, then refresh discovery and re-feed identities |
 | `debugMode` | bool | false | Raw diagnostic rows (properties default) |
 | `*Position` | 1–8 | see properties | Row sort order per sensor |
+
+The property file contains production defaults. `SensorBatteryView.loadSettings()`
+currently keeps the intentional test overrides `debugMode = true`,
+`rescan = true`, and `textZoom` default `-2` with a lower clamp of `-2`;
+`showPmBattery` uses property default `false`. These source values are kept
+separate from the property defaults while the user tests the app.
+
+## Text overflow
+
+Rows remain sorted by their configured positions and are rendered inside clipped
+bands beneath a fixed “Sensors” label. The label and rows use the same adaptive
+font. The rows fill the remaining display height, stay visible together, and
+retain fixed vertical positions.
+Short strings stay centered. Text that overflows horizontally moves left and
+right, holding for two seconds at each endpoint at 12 pixels per second. A long
+title uses the same one-line movement.
+
+The field uses the `Dc` dimensions for the current layout and accounts for
+obscured edges horizontally. It shrinks the preferred font until every row fits;
+if needed, it then hides the title. On round displays, each row's text clip uses the
+available width at that vertical position, so rows near the center are wider
+than rows near the edge. Timing uses `System.getTimer()` and ordinary field
+redraws; there is no high-frequency animation timer.
 
 ### BLE lifecycle gating
 

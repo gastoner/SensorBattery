@@ -1,8 +1,4 @@
 <settings>
-    <setting propertyKey="@Properties.titleText" title="@Strings.titleText">
-        <settingConfig type="alphaNumeric" required="true"/>
-    </setting>
-
     <setting propertyKey="@Properties.showPmBattery" title="@Strings.showPmBattery">
         <settingConfig type="boolean"/>
     </setting>

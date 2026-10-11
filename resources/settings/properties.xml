@@ -1,5 +1,4 @@
 <properties>
-    <property id="titleText" type="string">Battery</property>
     <property id="showPmBattery" type="boolean">true</property>
     <property id="showShiftingBattery" type="boolean">true</property>
     <property id="showVaria" type="boolean">true</property>

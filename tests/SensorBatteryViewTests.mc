@@ -1,4 +1,6 @@
 import Toybox.Activity;
+import Toybox.AntPlus;
+import Toybox.Graphics;
 import Toybox.Lang;
 import Toybox.Sensor;
 import Toybox.Test;
@@ -39,6 +41,93 @@ class IdentityFeedViewProbe extends SensorBatteryView {
     }
 
     function manager() as BleManagerProbe { return mBleMgr as BleManagerProbe; }
+}
+
+(:test)
+class BatteryColorProbe extends SensorBatteryView {
+    function initialize() { SensorBatteryView.initialize(); }
+    public function loadSettings() as Void {}
+    function colorForPercent(pct as Number or Float) as Graphics.ColorValue { return percentToColor(pct); }
+    function colorForStatus(status as AntPlus.BatteryStatusValue) as Graphics.ColorValue {
+        return batteryStatusToColor(status);
+    }
+    function percentForStatus(status as AntPlus.BatteryStatusValue) as Number {
+        return batteryStatusToPercent(status);
+    }
+}
+
+(:test)
+function batteryColorUsesCommonPercentBands(logger as Test.Logger) as Boolean {
+    var view = new BatteryColorProbe();
+    Test.assertEqual(view.colorForPercent(-1.0f), Graphics.COLOR_LT_GRAY);
+    Test.assertEqual(view.colorForPercent(0.0f), Graphics.COLOR_RED);
+    Test.assertEqual(view.colorForPercent(24.9f), Graphics.COLOR_RED);
+    Test.assertEqual(view.colorForPercent(25.0f), Graphics.COLOR_ORANGE);
+    Test.assertEqual(view.colorForPercent(49.9f), Graphics.COLOR_ORANGE);
+    Test.assertEqual(view.colorForPercent(50.0f), Graphics.COLOR_DK_GREEN);
+    Test.assertEqual(view.colorForPercent(73.0f), Graphics.COLOR_DK_GREEN);
+    Test.assertEqual(view.colorForPercent(100.0f), Graphics.COLOR_DK_GREEN);
+    Test.assertEqual(view.colorForPercent(-1), Graphics.COLOR_LT_GRAY);
+    Test.assertEqual(view.colorForPercent(0), Graphics.COLOR_RED);
+    Test.assertEqual(view.colorForPercent(24), Graphics.COLOR_RED);
+    Test.assertEqual(view.colorForPercent(25), Graphics.COLOR_ORANGE);
+    Test.assertEqual(view.colorForPercent(49), Graphics.COLOR_ORANGE);
+    Test.assertEqual(view.colorForPercent(50), Graphics.COLOR_DK_GREEN);
+
+    var statuses = [
+        AntPlus.BATT_STATUS_INVALID,
+        AntPlus.BATT_STATUS_CRITICAL,
+        AntPlus.BATT_STATUS_LOW,
+        AntPlus.BATT_STATUS_OK,
+        AntPlus.BATT_STATUS_GOOD,
+        AntPlus.BATT_STATUS_NEW
+    ] as Array<AntPlus.BatteryStatusValue>;
+    for (var i = 0; i < statuses.size(); i++) {
+        var status = statuses[i];
+        Test.assertEqual(view.colorForStatus(status), view.colorForPercent(view.percentForStatus(status)));
+    }
+    return true;
+}
+
+(:test)
+class ViewLabelManager extends BleBatteryManager {
+    function initialize() { BleBatteryManager.initialize(false, false, false); }
+    function getSelectionPrompt(slot as Number) as String { return "Select BLE sensor"; }
+    function getGarminNamesDebug(slot as Number) as String { return "ANT sensor"; }
+    function hasSelectedSensor(slot as Number) as Boolean { return slot == 2; }
+    function getSelectedSensorName(slot as Number) as String { return slot == 2 ? "Assioma BLE" : ""; }
+    function getObservedBleSerial(slot as Number) as String { return slot == 2 ? "BLE-42" : ""; }
+}
+
+(:test)
+class SensorLabelViewProbe extends SensorBatteryView {
+    function initialize() {
+        SensorBatteryView.initialize();
+        mBleMgr = new ViewLabelManager();
+    }
+    function selectionPrompt(category as String, slot as Number) as String {
+        return categorySelectionPrompt(category, slot);
+    }
+    function debugSuffix(slot as Number, attemptedName as String) as String {
+        return formatBleDebugSuffix(slot, attemptedName);
+    }
+}
+
+(:test)
+function bleSelectionNameAppearsUnderAntLabelWithAttemptAndSerial(logger as Test.Logger) as Boolean {
+    var view = new SensorLabelViewProbe();
+    Test.assertEqual(view.selectionPrompt("HRM", 1), "HRM: Select BLE sensor");
+    Test.assertEqual(view.selectionPrompt("PM", 2), "PM: Select BLE sensor");
+    Test.assertEqual(view.selectionPrompt("Di2", 0), "Di2: Select BLE sensor");
+
+    var suffix = view.debugSuffix(2, "Assioma current attempt");
+    Test.assert(suffix.find("A:ANT sensor|Assioma BLE") != null);
+    Test.assert(suffix.find("SEL:") == null);
+    Test.assert(suffix.find("P:Assioma current attempt") != null);
+    Test.assert(suffix.find("SN:BLE-42") != null);
+    Test.assert(suffix.find("P:BLE-42") == null);
+    Test.assert(suffix.find("SN:Assioma current attempt") == null);
+    return true;
 }
 
 // Exercise the complete compute -> registry -> candidate feed. Calling the

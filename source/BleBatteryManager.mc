@@ -1,53 +1,175 @@
 import Toybox.Application.Storage;
 import Toybox.BluetoothLowEnergy;
 import Toybox.Lang;
+import Toybox.Sensor;
+import Toybox.System;
 
-class BleInnerDelegate extends BluetoothLowEnergy.BleDelegate {
-    private var mOuter as BleBatteryManager;
+module BleBatteryStorage {
+    const SELECTION_VERSION = 2;
+    const SECURITY_UNCONFIRMED = 0;
+    const SECURITY_ENROLLMENT_PENDING = 1;
+    const SECURITY_BONDED = 2;
+    const SECURITY_OPEN = 3;
+    const SECURITY_BLOCKED = 4;
+    const SECURITY_NEW_SELECTION = 5;
 
-    function initialize(outer as BleBatteryManager) {
-        BleDelegate.initialize();
-        mOuter = outer;
+    function selectedKey(slot as Number) as String {
+        if (slot == 1) { return "bleSelectedHrm"; }
+        if (slot == 2) { return "bleSelectedPm"; }
+        return "bleSelectedDi2";
     }
 
-    function onProfileRegister(uuid as BluetoothLowEnergy.Uuid, status as BluetoothLowEnergy.Status) as Void {
+    function loadSelected(slot as Number) as Lang.Dictionary? {
+        var key = selectedKey(slot);
+        var value = Storage.getValue(key);
+        if (value instanceof Lang.Dictionary) {
+            var record = value as Lang.Dictionary;
+            var version = record["version"];
+            var result = record["result"];
+            var name = record["name"];
+            if (version instanceof Number && (version == 1 || version == SELECTION_VERSION) &&
+                    result instanceof BluetoothLowEnergy.ScanResult && name instanceof String) {
+                if (version == SELECTION_VERSION) { return record; }
+                return {
+                    "version" => SELECTION_VERSION,
+                    "result" => result,
+                    "name" => name,
+                    "security" => SECURITY_UNCONFIRMED
+                };
+            }
+            return null;
+        }
+        // Read existing installs written before the selection record format.
+        if (value instanceof BluetoothLowEnergy.ScanResult) {
+            var legacyName = Storage.getValue(key + "Name");
+            return {
+                "version" => 1,
+                "result" => value as BluetoothLowEnergy.ScanResult,
+                "name" => legacyName instanceof String ? legacyName as String : "",
+                "security" => SECURITY_UNCONFIRMED
+            };
+        }
+        return null;
     }
 
-    function onScanStateChange(scanState as BluetoothLowEnergy.ScanState, status as BluetoothLowEnergy.Status) as Void {
-        mOuter.onScanChanged(scanState, status);
+    function saveSelected(slot as Number, result as BluetoothLowEnergy.ScanResult, name as String,
+            security as Number) as Boolean {
+        try {
+            var bleSerial = "";
+            var current = loadSelected(slot);
+            if (current != null) {
+                var currentResult = current["result"];
+                var currentSerial = current["bleSerial"];
+                if (currentResult instanceof BluetoothLowEnergy.ScanResult &&
+                        result.isSameDevice(currentResult as BluetoothLowEnergy.ScanResult) &&
+                        currentSerial instanceof String) {
+                    bleSerial = currentSerial as String;
+                }
+            }
+            Storage.setValue(selectedKey(slot), {
+                "version" => SELECTION_VERSION,
+                "result" => result,
+                "name" => name,
+                "security" => security,
+                "bleSerial" => bleSerial
+            });
+            try { Storage.deleteValue(selectedKey(slot) + "Name"); } catch (exLegacy) {}
+            return true;
+        } catch (ex) { return false; }
     }
 
-    function onScanResults(scanResults as BluetoothLowEnergy.Iterator) as Void {
-        mOuter.onScanResult(scanResults);
+    function selectedBleSerial(slot as Number, result as BluetoothLowEnergy.ScanResult) as String {
+        try {
+            var record = loadSelected(slot);
+            if (record == null) { return ""; }
+            var savedResult = record["result"];
+            var serial = record["bleSerial"];
+            if (savedResult instanceof BluetoothLowEnergy.ScanResult && serial instanceof String &&
+                    result.isSameDevice(savedResult as BluetoothLowEnergy.ScanResult)) {
+                return serial as String;
+            }
+        } catch (ex) {}
+        return "";
     }
 
-    function onConnectedStateChanged(device as BluetoothLowEnergy.Device, state as BluetoothLowEnergy.ConnectionState) as Void {
-        mOuter.onConnectionChanged(device, state);
+    function updateSelectedBleSerial(slot as Number, result as BluetoothLowEnergy.ScanResult,
+            serial as String) as Boolean {
+        try {
+            var record = loadSelected(slot);
+            if (record == null) { return false; }
+            var savedResult = record["result"];
+            var name = record["name"];
+            if (!(savedResult instanceof BluetoothLowEnergy.ScanResult) || !(name instanceof String) ||
+                    !result.isSameDevice(savedResult as BluetoothLowEnergy.ScanResult)) { return false; }
+            Storage.setValue(selectedKey(slot), {
+                "version" => SELECTION_VERSION,
+                "result" => savedResult as BluetoothLowEnergy.ScanResult,
+                "name" => name as String,
+                "security" => selectionSecurity(record as Lang.Dictionary),
+                "bleSerial" => serial
+            });
+            return true;
+        } catch (ex) { return false; }
     }
 
-    function onCharacteristicRead(char as BluetoothLowEnergy.Characteristic, status as BluetoothLowEnergy.Status, value as Lang.ByteArray) as Void {
-        mOuter.onCharRead(char, status, value);
+    function selectionSecurity(record as Lang.Dictionary) as Number {
+        var version = record["version"];
+        var value = record["security"];
+        if (version instanceof Number && version == SELECTION_VERSION && value instanceof Number &&
+                value >= SECURITY_UNCONFIRMED && value <= SECURITY_NEW_SELECTION) {
+            return value as Number;
+        }
+        return SECURITY_UNCONFIRMED;
     }
 
-    function onCharacteristicChanged(char as BluetoothLowEnergy.Characteristic, value as Lang.ByteArray) as Void {
-        mOuter.onCharChanged(char, value);
+    function updateSecurity(slot as Number, security as Number) as Boolean {
+        var record = loadSelected(slot);
+        if (record == null) { return false; }
+        var result = record["result"] as BluetoothLowEnergy.ScanResult?;
+        var name = record["name"] as String?;
+        if (result == null || name == null) { return false; }
+        return saveSelected(slot, result as BluetoothLowEnergy.ScanResult, name as String, security);
     }
 
-    function onCharacteristicWrite(char as BluetoothLowEnergy.Characteristic, status as BluetoothLowEnergy.Status) as Void {
+    function clearSelected(slot as Number) as Boolean {
+        try {
+            Storage.deleteValue(selectedKey(slot));
+            try { Storage.deleteValue(selectedKey(slot) + "Name"); } catch (exLegacy) {}
+            return true;
+        } catch (ex) { return false; }
     }
 
-    function onDescriptorRead(desc as BluetoothLowEnergy.Descriptor, status as BluetoothLowEnergy.Status, value as Lang.ByteArray) as Void {
+}
+
+module BleScanUtils {
+    function hasService(result as BluetoothLowEnergy.ScanResult, uuid as BluetoothLowEnergy.Uuid?) as Boolean {
+        if (uuid == null) { return false; }
+        try {
+            var uuids = result.getServiceUuids();
+            for (var item = uuids.next(); item != null; item = uuids.next()) {
+                if ((item as BluetoothLowEnergy.Uuid).equals(uuid)) { return true; }
+            }
+        } catch (ex) {}
+        return false;
     }
 
-    function onDescriptorWrite(desc as BluetoothLowEnergy.Descriptor, status as BluetoothLowEnergy.Status) as Void {
+    function hasManufacturerData(result as BluetoothLowEnergy.ScanResult, manufacturerId as Number) as Boolean {
+        try { return result.getManufacturerSpecificData(manufacturerId) != null; } catch (ex) {}
+        return false;
     }
 }
 
-class BleBatteryManager {
+class BleBatteryManager extends BluetoothLowEnergy.BleDelegate {
     private const DEV_DI2 = 0;
     private const DEV_HRM = 1;
     private const DEV_PM = 2;
     private const DEV_COUNT = 3;
+    private const SECURITY_UNCONFIRMED = 0;
+    private const SECURITY_ENROLLMENT_PENDING = 1;
+    private const SECURITY_BONDED = 2;
+    private const SECURITY_OPEN = 3;
+    private const SECURITY_BLOCKED = 4;
+    private const SECURITY_NEW_SELECTION = 5;
 
     private const PHASE_HRM = 0;
     private const PHASE_HRM_WAIT = 1;
@@ -90,8 +212,8 @@ class BleBatteryManager {
 
     private var mMgrState as Number = MGR_OFF;
     private var mErrorMsg as String = "";
-    private var mInner as BleInnerDelegate?;
     private var mProfileRegistered as Boolean = false;
+    private var mNativePickerPaused as Boolean = false;
     private var mScanDeviceCount as Number = 0;
 
     private var mDevState as Array<Number>;
@@ -107,10 +229,20 @@ class BleBatteryManager {
     private var mDeviceName as Array<String>;
     private var mBatterySourceName as Array<String>;
     private var mStoredName as Array<String>;
+    private var mSelectedResults as Array<BluetoothLowEnergy.ScanResult?>;
+    private var mSelectedNames as Array<String>;
+    private var mSelectedBleSerials as Array<String>;
+    private var mSelectionSecurity as Array<Number>;
+    private var mSelectedAttempt as Array<Boolean>;
+    private var mFallbackAttempt as Array<Boolean>;
+    private var mFallbackPauseUntil as Array<Number>;
+    private var mBondRequested as Array<Boolean>;
+    private var mBondPending as Array<Boolean>;
+    private var mSecureStrategyActive as Array<Boolean>;
+    private var mRejectSelectedUnsecured as Array<Boolean>;
     private var mDevices as Array<BluetoothLowEnergy.Device?>;
     private var mBatteryChars as Array<BluetoothLowEnergy.Characteristic?>;
     private var mSerialChars as Array<BluetoothLowEnergy.Characteristic?>;
-    private var mCachedScanResult as Array<BluetoothLowEnergy.ScanResult?>;
 
     private var mPairingSlot as Number = -1;
     // pairDevice must run from compute(), not onScanResults (CIQQA-4261 / VM crash)
@@ -122,9 +254,6 @@ class BleBatteryManager {
     private var mTickCount as Number = 0;
     private var mPhaseStartTick as Number = 0;
     private var mDi2Needed as Boolean = true;
-    private var mSubResult as String = "";
-    private var mLastScanInfo as String = "";
-    private var mDebugVerbose as Boolean = false;
     private var mDi2ScanName as String = "";
     private var mPairStartTick as Number = 0;
     private var mScanStartTick as Number = 0;
@@ -144,6 +273,7 @@ class BleBatteryManager {
     private var mDi2ProbeScanResult as BluetoothLowEnergy.ScanResult?;
     private var mDi2ProbeIdMatch as Boolean = false;
     private var mDi2SerialReadAttempts as Number = 0;
+    private var mDi2SerialPending as Boolean = false;
     private var mDi2RejectedScans as Array<BluetoothLowEnergy.ScanResult>;
 
     // Debug/ranking values are primitive; a native result is handed off only
@@ -152,7 +282,6 @@ class BleBatteryManager {
     private var mBestScanName as String = "";
     private var mBestScanSlot as Number = -1;
     private var mBestScanTier as Number = 0;
-    private var mBestScanRssi as Number = -999;
 
     // Per slot: Garmin can store ~3 HRMs / ~3 PMs / etc.
     // Names: one display entry per stored sensor. IDs: full + 16-bit per sensor, plus live ANT.
@@ -166,17 +295,63 @@ class BleBatteryManager {
     private var mGarminNames as Array<String>;   // flat: slot * MAX_GARM_NAMES + i
     private var mGarminIds as Array<Number>;     // primary ANT ID per Garmin name entry
     private var mGarminNameCount as Array<Number>;
-    private var mMatchBleAddr as Array<ByteArray?>; // optional MAC from SensorInfo :bleAddress
     private var mIdentityTrusted as Array<Boolean>;
-    private var mBattSvcFound as Boolean = false;
-    private var mBattCharFound as Boolean = false;
-    private var mServiceDiscoveryResult as String = "";
     private var mSensorsScanned as Boolean = false;
-    private var mRejectedDeviceNames as Array<String>;
     private var mLastScanHadRegisteredAntId as Array<Boolean>;
     private var mLiveAntTarget as Array<Number>;
 
+    private function setSlotWanted(slot as Number, wanted as Boolean) as Void {
+        var wasWanted = mWant[slot];
+        if (wasWanted == wanted) { return; }
+        mWant[slot] = wanted;
+        if (wanted) {
+            mNeedsRefresh[slot] = true;
+            mRetryCount[slot] = 0;
+            mLastRefreshTick[slot] = 0;
+            mFailedRetryTick[slot] = 0;
+            if (slot == DEV_DI2) { mDi2Needed = true; }
+            return;
+        }
+
+        mSelectedAttempt[slot] = false;
+        mFallbackAttempt[slot] = false;
+        mBondRequested[slot] = false;
+        forceDisconnectSlot(slot);
+        if (activeSlot() == slot) {
+            stopScanning();
+            mPhase = waitPhaseForSlot(slot);
+            mPhaseStartTick = mTickCount;
+        }
+    }
+
+    // Narrow storage seam keeps production validation in BleBatteryStorage
+    // while allowing restart/control-flow tests to share a simulated store.
+    protected function loadSelectionRecord(slot as Number) as Lang.Dictionary? {
+        return BleBatteryStorage.loadSelected(slot);
+    }
+
+    protected function saveSelectionRecord(slot as Number, result as BluetoothLowEnergy.ScanResult,
+            name as String, security as Number) as Boolean {
+        return BleBatteryStorage.saveSelected(slot, result, name, security);
+    }
+
+    protected function updateSelectionSecurity(slot as Number, security as Number) as Boolean {
+        return BleBatteryStorage.updateSecurity(slot, security);
+    }
+
+    protected function clearSelectionRecord(slot as Number) as Boolean {
+        return BleBatteryStorage.clearSelected(slot);
+    }
+
+    function configure(wantDi2 as Boolean, wantHrm as Boolean, wantPm as Boolean) as Void {
+        if (mWant[DEV_DI2] == wantDi2 && mWant[DEV_HRM] == wantHrm && mWant[DEV_PM] == wantPm) { return; }
+        setSlotWanted(DEV_DI2, wantDi2);
+        setSlotWanted(DEV_HRM, wantHrm);
+        setSlotWanted(DEV_PM, wantPm);
+    }
+
     function initialize(wantDi2 as Boolean, wantHrm as Boolean, wantPm as Boolean) {
+        BleDelegate.initialize();
         mWant = new Array<Boolean>[DEV_COUNT];
         mWant[DEV_DI2] = wantDi2;
         mWant[DEV_HRM] = wantHrm;
@@ -194,16 +369,25 @@ class BleBatteryManager {
         mDeviceName = new Array<String>[DEV_COUNT];
         mBatterySourceName = new Array<String>[DEV_COUNT];
         mStoredName = new Array<String>[DEV_COUNT];
+        mSelectedResults = new Array<BluetoothLowEnergy.ScanResult?>[DEV_COUNT];
+        mSelectedNames = new Array<String>[DEV_COUNT];
+        mSelectedBleSerials = new Array<String>[DEV_COUNT];
+        mSelectionSecurity = new Array<Number>[DEV_COUNT];
+        mSelectedAttempt = new Array<Boolean>[DEV_COUNT];
+        mFallbackAttempt = new Array<Boolean>[DEV_COUNT];
+        mFallbackPauseUntil = new Array<Number>[DEV_COUNT];
+        mBondRequested = new Array<Boolean>[DEV_COUNT];
+        mBondPending = new Array<Boolean>[DEV_COUNT];
+        mSecureStrategyActive = new Array<Boolean>[DEV_COUNT];
+        mRejectSelectedUnsecured = new Array<Boolean>[DEV_COUNT];
         mDevices = new Array<BluetoothLowEnergy.Device?>[DEV_COUNT];
         mBatteryChars = new Array<BluetoothLowEnergy.Characteristic?>[DEV_COUNT];
         mSerialChars = new Array<BluetoothLowEnergy.Characteristic?>[DEV_COUNT];
-        mCachedScanResult = new Array<BluetoothLowEnergy.ScanResult?>[DEV_COUNT];
         mCandIds = new Array<Number>[DEV_COUNT * MAX_CAND_IDS];
         mCandIdCount = new Array<Number>[DEV_COUNT];
         mGarminNames = new Array<String>[DEV_COUNT * MAX_GARM_NAMES];
         mGarminIds = new Array<Number>[DEV_COUNT * MAX_GARM_NAMES];
         mGarminNameCount = new Array<Number>[DEV_COUNT];
-        mMatchBleAddr = new Array<ByteArray?>[DEV_COUNT];
         mIdentityTrusted = new Array<Boolean>[DEV_COUNT];
         mLastScanHadRegisteredAntId = new Array<Boolean>[DEV_COUNT];
         mLiveAntTarget = new Array<Number>[DEV_COUNT];
@@ -229,38 +413,72 @@ class BleBatteryManager {
             mDeviceName[i] = "";
             mBatterySourceName[i] = "";
             mStoredName[i] = "";
+            mSelectedBleSerials[i] = "";
+            var selection = null;
+            try {
+                selection = loadSelectionRecord(i);
+            } catch (exStorage) {
+                mErrorMsg = "storage:" + exStorage.getErrorMessage();
+            }
+            if (selection != null) {
+                mSelectedResults[i] = selection["result"] as BluetoothLowEnergy.ScanResult?;
+                mSelectedNames[i] = selection["name"] as String;
+                var selectedSerial = selection["bleSerial"];
+                if (selectedSerial instanceof String) {
+                    mSelectedBleSerials[i] = selectedSerial as String;
+                }
+                mSelectionSecurity[i] = BleBatteryStorage.selectionSecurity(selection as Lang.Dictionary);
+            } else {
+                mSelectedResults[i] = null;
+                mSelectedNames[i] = "";
+                mSelectedBleSerials[i] = "";
+                mSelectionSecurity[i] = SECURITY_UNCONFIRMED;
+            }
+            mSelectedAttempt[i] = mSelectedResults[i] != null;
+            mFallbackAttempt[i] = false;
+            mFallbackPauseUntil[i] = 0;
+            mBondRequested[i] = false;
+            mBondPending[i] = false;
+            mSecureStrategyActive[i] = false;
+            mRejectSelectedUnsecured[i] = false;
             mDevices[i] = null;
             mBatteryChars[i] = null;
             mSerialChars[i] = null;
-            mCachedScanResult[i] = null;
             mCandIdCount[i] = 0;
             mGarminNameCount[i] = 0;
-            mMatchBleAddr[i] = null;
             mIdentityTrusted[i] = false;
             mLastScanHadRegisteredAntId[i] = false;
             mLiveAntTarget[i] = 0;
         }
 
         mPhase = bootPhase();
-        mRejectedDeviceNames = [] as Array<String>;
         mDi2RejectedScans = [] as Array<BluetoothLowEnergy.ScanResult>;
 
-        // Di2: prefer persisted ANT serial; ignore legacy bleDi2Addr
+        // Keep legacy identity values intact for older installs and legacy
+        // matching. The current selection record takes precedence where present.
         loadStoredDi2Serial();
-        try { Storage.deleteValue("bleDi2Addr"); } catch (exAddr) {}
         loadStoredName(DEV_DI2, "bleDi2Name");
-        // Legacy PM/HRM BLE name keys — never persist those anymore
-        try { Storage.deleteValue("bleHrmName"); } catch (ex0) {}
-        try { Storage.deleteValue("blePmName"); } catch (ex1) {}
         var scanned = Storage.getValue("bleSensorsScanned");
         mSensorsScanned = (scanned instanceof Boolean && scanned as Boolean);
     }
 
     private function bootPhase() as Number {
-        if (mWant[DEV_HRM]) { return PHASE_HRM; }
-        if (mWant[DEV_PM]) { return PHASE_PM; }
-        if (mWant[DEV_DI2]) { return PHASE_DI2; }
+        if (slotCanSample(DEV_HRM)) { return PHASE_HRM; }
+        if (slotCanSample(DEV_PM)) { return PHASE_PM; }
+        if (slotCanSample(DEV_DI2)) { return PHASE_DI2; }
         return PHASE_IDLE;
+    }
+
+    protected function nativeSensorSelectionSupported() as Boolean {
+        return (Sensor has :SensorDelegate) && (Sensor has :notifyScanComplete);
+    }
+
+    function hasSelectedSensor(slot as Number) as Boolean {
+        return slot >= 0 && slot < DEV_COUNT && mSelectedResults[slot] != null;
+    }
+
+    function requiresSensorSelection(slot as Number) as Boolean {
+        return slot >= 0 && slot < DEV_COUNT && nativeSensorSelectionSupported() && !hasSelectedSensor(slot);
     }
 
     private function loadStoredName(slot as Number, key as String) as Void {
@@ -278,7 +496,8 @@ class BleBatteryManager {
     }
 
     private function slotCanSample(slot as Number) as Boolean {
-        return slotWanted(slot) && mRetryCount[slot] < MAX_RETRIES && mNeedsRefresh[slot];
+        return slotWanted(slot) && !requiresSensorSelection(slot) &&
+            mRetryCount[slot] < MAX_RETRIES;
     }
 
     private function sampleTimeout(slot as Number) as Number {
@@ -305,15 +524,6 @@ class BleBatteryManager {
         return PHASE_DI2_WAIT;
     }
 
-    function setDebugVerbose(on as Boolean) as Void {
-        mDebugVerbose = on;
-        if (!on) {
-            mLastScanInfo = "";
-            mSubResult = "";
-            mServiceDiscoveryResult = "";
-        }
-    }
-
     // Activity HR includes Garmin's connected ANT+ or BLE HRM on an Edge.
     function setHrDataLive(live as Boolean) as Void {
         if (!live) { mLiveAntTarget[DEV_HRM] = 0; }
@@ -331,7 +541,7 @@ class BleBatteryManager {
     }
 
     private function isShimanoScanResult(result as BluetoothLowEnergy.ScanResult) as Boolean {
-        return hasShimanoManuf(result) || scanHasShimanoAdvUuid(result);
+        return BleScanUtils.hasManufacturerData(result, 1098) || BleScanUtils.hasService(result, mShimanoAdvUuid);
     }
 
     // HRM/PM retain service-based signal fallback when no ANT ID matches.
@@ -355,7 +565,6 @@ class BleBatteryManager {
         mBestScanName = "";
         mBestScanSlot = -1;
         mBestScanTier = MATCH_NONE;
-        mBestScanRssi = -999;
     }
 
     private function nameMatchesLiveAntTarget(slot as Number, bleName as String) as Boolean {
@@ -464,11 +673,11 @@ class BleBatteryManager {
         return newRssi > curRssi;
     }
 
-    private function bestEntryMatchForBleName(slot as Number, bleName as String?) as Array<Number> {
+    private function bestEntryMatchForBleName(slot as Number, bleName as String?) as Number {
         var tier = MATCH_NONE;
         var entry = -1;
         if (bleName == null || bleName.equals("")) {
-            return [tier, entry] as Array<Number>;
+            return (tier << 2) | (entry + 1);
         }
         for (var i = 0; i < mGarminNameCount[slot]; i++) {
             if (slot == DEV_DI2 && garminEntryMatchesBleStrict(slot, i, bleName)) {
@@ -490,21 +699,16 @@ class BleBatteryManager {
             tier = MATCH_ID;
             entry = -1;
         }
-        return [tier, entry] as Array<Number>;
+        // Pack the small match tuple into one Number to avoid allocating an
+        // Array for each advertisement visited during a scan callback.
+        return (tier << 2) | (entry + 1);
     }
 
     protected function isSignalTypeCandidate(slot as Number, result as BluetoothLowEnergy.ScanResult) as Boolean {
         if (slot == DEV_DI2) {
             return allowDi2ShimanoProbe() && isShimanoScanResult(result);
         }
-        var flags = scanUuidFlags(result);
-        if (slot == DEV_HRM) {
-            return flags[DEV_HRM];
-        }
-        if (slot == DEV_PM) {
-            return flags[DEV_PM];
-        }
-        return false;
+        return (slot == DEV_HRM || slot == DEV_PM) && (scanHrmPmFlags(result) & (1 << slot)) != 0;
     }
 
     private function scanBleNameFromResult(result as BluetoothLowEnergy.ScanResult) as String {
@@ -538,7 +742,6 @@ class BleBatteryManager {
             mShimanoAdvUuid = BluetoothLowEnergy.stringToUuid("000018ff-5348-494d-414e-4f5f424c4500");
             mPmSvcUuid = BluetoothLowEnergy.stringToUuid("00001818-0000-1000-8000-00805f9b34fb");
 
-            mInner = new BleInnerDelegate(self);
             registerProfile();
         } catch (ex) {
             mMgrState = MGR_ERROR;
@@ -547,33 +750,62 @@ class BleBatteryManager {
     }
 
     function stop() as Void {
-        try {
-            BluetoothLowEnergy.setScanState(BluetoothLowEnergy.SCAN_STATE_OFF);
-        } catch (ex) {}
-        for (var i = 0; i < DEV_COUNT; i++) {
-            if (mDevices[i] != null) {
-                try { BluetoothLowEnergy.unpairDevice(mDevices[i]); } catch (ex) {}
-            }
-            mDevices[i] = null;
-            mBatteryChars[i] = null;
-            mSerialChars[i] = null;
-            mCachedScanResult[i] = null;
-        }
+        // Mark this manager inactive before native calls can dispatch callbacks.
         mMgrState = MGR_OFF;
         mProfileRegistered = false;
+        mPairingSlot = -1;
+        mSubscribingSlot = -1;
         mPendingPairSlot = -1;
         mPendingPairResult = null;
         mPendingPairName = "";
         resetScanCandidate();
+        if (!SensorBatteryPairingInfo.isNativeScanActive()) {
+            try {
+                BluetoothLowEnergy.setScanState(BluetoothLowEnergy.SCAN_STATE_OFF);
+            } catch (ex) {}
+        }
+        for (var i = 0; i < DEV_COUNT; i++) {
+            var device = mDevices[i];
+            mDevices[i] = null;
+            mBatteryChars[i] = null;
+            mSerialChars[i] = null;
+            mDevState[i] = DS_IDLE;
+            mSelectedAttempt[i] = false;
+            mFallbackAttempt[i] = false;
+            mFallbackPauseUntil[i] = 0;
+            mBondRequested[i] = false;
+            if (device != null) {
+                try { BluetoothLowEnergy.unpairDevice(device as BluetoothLowEnergy.Device); } catch (ex) {}
+            }
+        }
         mDi2ProbeScanResult = null;
         mDi2ProbeIdMatch = false;
         mDi2SerialReadAttempts = 0;
-        mRejectedDeviceNames = [] as Array<String>;
+        mDi2SerialPending = false;
+        mPhase = PHASE_IDLE;
         mDi2RejectedScans = [] as Array<BluetoothLowEnergy.ScanResult>;
     }
 
     function compute() as Void {
         if (mMgrState == MGR_OFF) { return; }
+        if (SensorBatteryPairingInfo.isNativeScanActive()) {
+            mNativePickerPaused = true;
+            return;
+        }
+        if (mNativePickerPaused) {
+            mNativePickerPaused = false;
+            if (mMgrState == MGR_SCANNING) { mMgrState = MGR_RUNNING; }
+            mPendingPairSlot = -1;
+            mPendingPairResult = null;
+            mPendingPairName = "";
+            try {
+                if (mProfileRegistered) { BluetoothLowEnergy.setDelegate(self); }
+            } catch (exResume) {
+                mMgrState = MGR_ERROR;
+                mErrorMsg = "delegate:" + exResume.getErrorMessage();
+                mErrorRetryTick = mTickCount + mErrorBackoff;
+            }
+        }
         try {
             computeTick();
         } catch (ex) {
@@ -583,8 +815,13 @@ class BleBatteryManager {
         }
     }
 
+    function pauseForNativePicker() as Void {
+        mNativePickerPaused = true;
+    }
+
     protected function computeTick() as Void {
         mTickCount++;
+        syncSelectedPreferences();
         processPendingPair();
 
         if (mPhase == PHASE_IDLE && mMgrState == MGR_ERROR) {
@@ -613,6 +850,10 @@ class BleBatteryManager {
         }
 
         var elapsed = mTickCount - mPhaseStartTick;
+        var timingSlot = activeSlot();
+        if (timingSlot >= 0 && mFallbackAttempt[timingSlot] && mFallbackPauseUntil[timingSlot] > 0) {
+            elapsed = mTickCount < mFallbackPauseUntil[timingSlot] ? 0 : mTickCount - mFallbackPauseUntil[timingSlot];
+        }
 
         if (mPhase == PHASE_HRM) {
             computeHrmPhase(elapsed);
@@ -666,19 +907,22 @@ class BleBatteryManager {
     }
 
     private function ensureConnecting(slot as Number) as Void {
+        if (requiresSensorSelection(slot)) { return; }
         if (mDevState[slot] == DS_DISCONNECTED || mDevState[slot] == DS_IDLE) {
-            if ((slot == DEV_HRM || slot == DEV_PM || slot == DEV_DI2) && tryPairedDeviceForSlot(slot)) {
+            if (mFallbackPauseUntil[slot] > mTickCount) { return; }
+            if (tryPairedDeviceForSlot(slot)) {
                 return;
             }
-            if (!tryReconnectCached(slot)) {
-                requestScan();
-            }
+            requestScan();
         }
     }
 
     private function tryPairedDeviceForSlot(slot as Number) as Boolean {
+        if (requiresSensorSelection(slot)) { return false; }
+        // A user-selected identity must be rediscovered from a fresh advertisement.
+        if (mSelectedResults[slot] != null) { return false; }
         if (slot == DEV_DI2) {
-            return tryPairedDi2Device();
+            return false;
         }
         if (slot != DEV_HRM && slot != DEV_PM) { return false; }
         try {
@@ -715,11 +959,6 @@ class BleBatteryManager {
         return false;
     }
 
-    private function tryPairedDi2Device() as Boolean {
-        // Di2 reclaim uses stored MAC + live scan — avoid claiming unknown paired BLE devices
-        return false;
-    }
-
     private function beginSamplePhase(slot as Number) as Void {
         if ((slot == DEV_HRM || slot == DEV_PM) && mRetryCount[slot] == 0) {
             mScanPauseUntilTick = mTickCount;
@@ -727,11 +966,19 @@ class BleBatteryManager {
         }
         mPhase = phaseForSlot(slot);
         mPhaseStartTick = mTickCount;
+        reconcileSelectionSecurity(slot);
         mBatteryRead[slot] = false;
-        if ((slot == DEV_HRM || slot == DEV_PM || slot == DEV_DI2) && tryPairedDeviceForSlot(slot)) {
+        mSelectedAttempt[slot] = mSelectedResults[slot] != null;
+        mFallbackAttempt[slot] = false;
+        mFallbackPauseUntil[slot] = 0;
+        mBondRequested[slot] = false;
+        mBondPending[slot] = false;
+        mSecureStrategyActive[slot] = false;
+        if (slot == DEV_DI2) { mDi2SerialPending = false; }
+        if (tryPairedDeviceForSlot(slot)) {
             return;
         }
-        if (!tryReconnectCached(slot)) { requestScan(); }
+        requestScan();
     }
 
     private function computeBriefPhase(slot as Number, elapsed as Number) as Void {
@@ -744,17 +991,32 @@ class BleBatteryManager {
         handlePairTimeout(slot, slot == DEV_PM ? "pm pair timeout" : "di2 pair timeout");
         ensureConnecting(slot);
 
-        if (mBatteryRead[slot] || elapsed >= sampleTimeout(slot)) {
+        if (!mBatteryRead[slot] && mSelectedAttempt[slot] && !mFallbackAttempt[slot] &&
+                elapsed >= sampleTimeout(slot) && !nativeSensorSelectionSupported()) {
+            beginFallbackAttempt(slot);
+            return;
+        }
+        var serialPending = slot == DEV_DI2 && mSelectedAttempt[slot] && mDi2SerialPending;
+        if ((mBatteryRead[slot] && !mBondPending[slot] && !serialPending) ||
+                elapsed >= sampleTimeout(slot)) {
+            if (mBondPending[slot]) {
+                if (selectedIsBonded(slot)) { markBonded(slot); }
+                else { markOpenIfUnconfirmed(slot); }
+            }
             if (!mBatteryRead[slot]) {
-                mRetryCount[slot]++;
-                if (slot == DEV_PM && mRetryCount[slot] >= MAX_RETRIES) {
+                if (nativeSensorSelectionSupported() && mSelectedAttempt[slot]) {
+                    mRetryCount[slot] = 0;
+                    mNeedsRefresh[slot] = false;
+                    mLastRefreshTick[slot] = mTickCount;
+                } else {
+                    mRetryCount[slot]++;
+                }
+                if (!(nativeSensorSelectionSupported() && mSelectedAttempt[slot]) &&
+                        slot == DEV_PM && mRetryCount[slot] >= MAX_RETRIES) {
                     mFailedRetryTick[slot] = mTickCount + refreshInterval(slot);
                 }
             }
             else { mLastRefreshTick[slot] = mTickCount; }
-            if (!mBatteryRead[slot] && mRetryCount[slot] >= MAX_RETRIES) {
-                clearCachedScanResult(slot);
-            }
             forceDisconnectSlot(slot);
             mPhase = waitPhaseForSlot(slot);
             mPhaseStartTick = mTickCount;
@@ -776,10 +1038,25 @@ class BleBatteryManager {
         handlePairTimeout(DEV_HRM, "pair timeout");
         ensureConnecting(DEV_HRM);
 
-        if (mBatteryRead[DEV_HRM] || elapsed >= HRM_TIMEOUT) {
+        if (!mBatteryRead[DEV_HRM] && mSelectedAttempt[DEV_HRM] && !mFallbackAttempt[DEV_HRM] &&
+                elapsed >= HRM_TIMEOUT && !nativeSensorSelectionSupported()) {
+            beginFallbackAttempt(DEV_HRM);
+            return;
+        }
+        if ((mBatteryRead[DEV_HRM] && !mBondPending[DEV_HRM]) || elapsed >= HRM_TIMEOUT) {
+            if (mBondPending[DEV_HRM]) {
+                if (selectedIsBonded(DEV_HRM)) { markBonded(DEV_HRM); }
+                else { markOpenIfUnconfirmed(DEV_HRM); }
+            }
             if (!mBatteryRead[DEV_HRM]) {
-                mRetryCount[DEV_HRM]++;
-                if (mRetryCount[DEV_HRM] >= MAX_RETRIES) {
+                if (nativeSensorSelectionSupported() && mSelectedAttempt[DEV_HRM]) {
+                    mRetryCount[DEV_HRM] = 0;
+                    mNeedsRefresh[DEV_HRM] = false;
+                } else {
+                    mRetryCount[DEV_HRM]++;
+                }
+                if (!(nativeSensorSelectionSupported() && mSelectedAttempt[DEV_HRM]) &&
+                        mRetryCount[DEV_HRM] >= MAX_RETRIES) {
                     mFailedRetryTick[DEV_HRM] = mTickCount + HRM_REFRESH_INTERVAL;
                 }
             } else {
@@ -787,13 +1064,181 @@ class BleBatteryManager {
                 mNeedsRefresh[DEV_HRM] = false;
             }
             mLastRefreshTick[DEV_HRM] = mTickCount;
-            if (!mBatteryRead[DEV_HRM] && mRetryCount[DEV_HRM] >= MAX_RETRIES) {
-                clearCachedScanResult(DEV_HRM);
-            }
             forceDisconnectSlot(DEV_HRM);
             mPhase = PHASE_HRM_WAIT;
             mPhaseStartTick = mTickCount;
         }
+    }
+
+    private function beginFallbackAttempt(slot as Number) as Void {
+        forceDisconnectSlot(slot);
+        mSelectedAttempt[slot] = false;
+        mFallbackAttempt[slot] = true;
+        mFallbackPauseUntil[slot] = mTickCount + UNPAIR_WAIT;
+        mScanPauseUntilTick = mFallbackPauseUntil[slot];
+        mScanBackoff = SCAN_PAUSE;
+        mPhaseStartTick = mTickCount;
+    }
+
+    function setSelectedSensor(slot as Number, result as BluetoothLowEnergy.ScanResult, name as String) as Void {
+        if (slot < 0 || slot >= DEV_COUNT) { return; }
+        var preservedSerial = matchesSelectedSensor(slot, result) ? mSelectedBleSerials[slot] : "";
+        if (!saveSelectionRecord(slot, result, name, SECURITY_NEW_SELECTION)) { return; }
+        mSelectedResults[slot] = result;
+        mSelectedNames[slot] = name;
+        mSelectedBleSerials[slot] = preservedSerial;
+        mSelectionSecurity[slot] = SECURITY_NEW_SELECTION;
+        mRejectSelectedUnsecured[slot] = false;
+        restartSlotForSelectionChange(slot, true);
+    }
+
+    protected function matchesSelectedSensor(slot as Number, result as BluetoothLowEnergy.ScanResult) as Boolean {
+        if (slot < 0 || slot >= DEV_COUNT || mSelectedResults[slot] == null || result == null) { return false; }
+        try { return result.isSameDevice(mSelectedResults[slot] as BluetoothLowEnergy.ScanResult); } catch (ex) {}
+        return false;
+    }
+
+    protected function isFallbackAttempt(slot as Number) as Boolean {
+        return slot >= 0 && slot < DEV_COUNT && mFallbackAttempt[slot];
+    }
+
+    protected function rejectsSelectedFallback(slot as Number) as Boolean {
+        return slot >= 0 && slot < DEV_COUNT && mRejectSelectedUnsecured[slot];
+    }
+
+    function clearSelectedSensor(slot as Number, result as BluetoothLowEnergy.ScanResult?) as Void {
+        if (slot < 0 || slot >= DEV_COUNT) { return; }
+        if (result != null && !matchesSelectedSensor(slot, result as BluetoothLowEnergy.ScanResult)) { return; }
+        if (!clearSelectionRecord(slot)) { return; }
+        mSelectedResults[slot] = null;
+        mSelectedNames[slot] = "";
+        mSelectedBleSerials[slot] = "";
+        mSelectionSecurity[slot] = SECURITY_UNCONFIRMED;
+        mRejectSelectedUnsecured[slot] = false;
+        restartSlotForSelectionChange(slot, false);
+    }
+
+    private function sameStoredResult(left as BluetoothLowEnergy.ScanResult?, right as BluetoothLowEnergy.ScanResult?) as Boolean {
+        if (left == null || right == null) { return left == null && right == null; }
+        try { return (left as BluetoothLowEnergy.ScanResult).isSameDevice(right as BluetoothLowEnergy.ScanResult); } catch (ex) {}
+        return false;
+    }
+
+    private function restartSlotForSelectionChange(slot as Number, selected as Boolean) as Void {
+        var wasActive = activeSlot() == slot || mPairingSlot == slot || mPendingPairSlot == slot || mDevices[slot] != null;
+        if (wasActive) {
+            forceDisconnectSlot(slot);
+            stopScanning();
+        } else {
+            mPendingPairSlot = mPendingPairSlot == slot ? -1 : mPendingPairSlot;
+            if (mPendingPairSlot < 0) { mPendingPairResult = null; mPendingPairName = ""; }
+            mDevices[slot] = null;
+            mBatteryChars[slot] = null;
+            mSerialChars[slot] = null;
+            mDevState[slot] = DS_DISCONNECTED;
+        }
+        mDeviceName[slot] = "";
+        mBatterySourceName[slot] = "";
+        mDevSerial[slot] = "";
+        mDevBatteryPct[slot] = -1;
+        mBatteryRead[slot] = false;
+        mRetryCount[slot] = 0;
+        mFailedRetryTick[slot] = 0;
+        mLastRefreshTick[slot] = 0;
+        mNeedsRefresh[slot] = true;
+        mSelectedAttempt[slot] = selected;
+        mFallbackAttempt[slot] = false;
+        mFallbackPauseUntil[slot] = 0;
+        mBondRequested[slot] = false;
+        mBondPending[slot] = false;
+        mSecureStrategyActive[slot] = false;
+        if (slot == DEV_DI2) { mDi2SerialPending = false; }
+        if (mPhase == phaseForSlot(slot)) {
+            mPhase = selected ? phaseForSlot(slot) : waitPhaseForSlot(slot);
+            mPhaseStartTick = mTickCount;
+        }
+    }
+
+    private function syncSelectedPreferences() as Void {
+        for (var slot = 0; slot < DEV_COUNT; slot++) {
+            var stored = null;
+            try { stored = loadSelectionRecord(slot); } catch (exRead) { continue; }
+            var nextResult = stored != null ? stored["result"] as BluetoothLowEnergy.ScanResult? : null;
+            var nextName = stored != null ? stored["name"] as String : "";
+            var nextSerial = "";
+            if (stored != null) {
+                var serialValue = stored["bleSerial"];
+                if (serialValue instanceof String) { nextSerial = serialValue as String; }
+            }
+            var nextSecurity = stored != null
+                ? BleBatteryStorage.selectionSecurity(stored as Lang.Dictionary) : SECURITY_UNCONFIRMED;
+            if (!sameStoredResult(mSelectedResults[slot], nextResult)) {
+                mSelectedResults[slot] = nextResult;
+                mSelectedNames[slot] = nextName;
+                mSelectedBleSerials[slot] = nextSerial;
+                mSelectionSecurity[slot] = nextSecurity;
+                mRejectSelectedUnsecured[slot] = nextSecurity == SECURITY_BLOCKED;
+                mBondRequested[slot] = nextSecurity == SECURITY_ENROLLMENT_PENDING ||
+                    nextSecurity == SECURITY_BONDED || nextSecurity == SECURITY_OPEN || nextSecurity == SECURITY_BLOCKED;
+                mBondPending[slot] = false;
+                restartSlotForSelectionChange(slot, nextResult != null);
+            } else if (stored != null) {
+                var previousSecurity = mSelectionSecurity[slot];
+                mSelectedNames[slot] = nextName;
+                mSelectedBleSerials[slot] = nextSerial;
+                mSelectionSecurity[slot] = nextSecurity;
+                if (nextSecurity == SECURITY_NEW_SELECTION && previousSecurity != SECURITY_NEW_SELECTION) {
+                    // Re-selecting the same entry is an explicit user retry.
+                    mRejectSelectedUnsecured[slot] = false;
+                    mBondRequested[slot] = false;
+                    mBondPending[slot] = false;
+                    restartSlotForSelectionChange(slot, true);
+                } else if (nextSecurity == SECURITY_BLOCKED) {
+                    mRejectSelectedUnsecured[slot] = true;
+                }
+            }
+        }
+    }
+
+    private function markOpenIfUnconfirmed(slot as Number) as Void {
+        if (mSelectionSecurity[slot] == SECURITY_ENROLLMENT_PENDING ||
+                mSelectionSecurity[slot] == SECURITY_UNCONFIRMED ||
+                mSelectionSecurity[slot] == SECURITY_NEW_SELECTION) {
+            mSelectionSecurity[slot] = SECURITY_OPEN;
+            updateSelectionSecurity(slot, SECURITY_OPEN);
+        }
+        mBondPending[slot] = false;
+    }
+
+    private function reconcileSelectionSecurity(slot as Number) as Void {
+        if (mSelectedResults[slot] == null) { return; }
+        if (mSelectionSecurity[slot] == SECURITY_BONDED ||
+                mSelectionSecurity[slot] == SECURITY_OPEN ||
+                mSelectionSecurity[slot] == SECURITY_BLOCKED ||
+                mSelectionSecurity[slot] == SECURITY_NEW_SELECTION) { return; }
+        if (selectedIsBonded(slot)) {
+            markBonded(slot);
+        } else {
+            // A prior app instance may have ended during enrollment. Do not
+            // launch another system prompt without a fresh picker selection.
+            markOpenIfUnconfirmed(slot);
+        }
+    }
+
+    private function markBonded(slot as Number) as Void {
+        mSelectionSecurity[slot] = SECURITY_BONDED;
+        mBondPending[slot] = false;
+        mBondRequested[slot] = true;
+        updateSelectionSecurity(slot, SECURITY_BONDED);
+    }
+
+    private function markSecurityBlocked(slot as Number, reason as String) as Void {
+        mSelectionSecurity[slot] = SECURITY_BLOCKED;
+        mBondPending[slot] = false;
+        mBondRequested[slot] = true;
+        mRejectSelectedUnsecured[slot] = true;
+        updateSelectionSecurity(slot, SECURITY_BLOCKED);
+        mErrorMsg = reason;
     }
 
     private function needsRefresh(slot as Number) as Boolean {
@@ -808,9 +1253,9 @@ class BleBatteryManager {
 
     private function computeIdle() as Void {
         var slot = -1;
-        if (needsRefresh(DEV_HRM)) { slot = DEV_HRM; }
-        else if (needsRefresh(DEV_PM)) { slot = DEV_PM; }
-        else if (needsRefresh(DEV_DI2)) { slot = DEV_DI2; }
+        if (slotWanted(DEV_HRM) && !requiresSensorSelection(DEV_HRM) && needsRefresh(DEV_HRM)) { slot = DEV_HRM; }
+        else if (slotWanted(DEV_PM) && !requiresSensorSelection(DEV_PM) && needsRefresh(DEV_PM)) { slot = DEV_PM; }
+        else if (slotWanted(DEV_DI2) && !requiresSensorSelection(DEV_DI2) && needsRefresh(DEV_DI2)) { slot = DEV_DI2; }
         if (slot < 0) { return; }
         mNeedsRefresh[slot] = true;
         mRetryCount[slot] = 0;
@@ -819,7 +1264,7 @@ class BleBatteryManager {
     }
 
     private function sampleDone(slot as Number) as Boolean {
-        return !slotWanted(slot) || mBatteryRead[slot] ||
+        return !slotCanSample(slot) || mBatteryRead[slot] ||
             mRetryCount[slot] >= MAX_RETRIES || !mNeedsRefresh[slot];
     }
 
@@ -848,6 +1293,7 @@ class BleBatteryManager {
 
     private function requestScan() as Void {
         if (mMgrState == MGR_SCANNING) { return; }
+        if (requiresSensorSelection(activeSlot())) { return; }
         if (mTickCount < mScanPauseUntilTick) { return; }
         startScanning();
     }
@@ -919,21 +1365,22 @@ class BleBatteryManager {
         } catch (ex) {}
 
         mProfileRegistered = true;
-        BluetoothLowEnergy.setDelegate(mInner);
+        if (!SensorBatteryPairingInfo.isNativeScanActive()) {
+            BluetoothLowEnergy.setDelegate(self);
+        } else {
+            mNativePickerPaused = true;
+        }
         if (mPhase == PHASE_IDLE) {
             mMgrState = MGR_IDLE;
             return;
         }
         if (!tryPairedDevices()) {
-            var slot = activeSlot();
-            if (slot < 0 || !tryReconnectCached(slot)) {
-                startScanning();
-            }
+            startScanning();
         }
     }
 
-    // HRM: id/name match while HR is live; PM: id in name or signal fallback.
-    // Di2: ANT id / MAC / stored name rules only.
+    // Paired HRM/PM devices require a registered ANT identity match.
+    // Di2 uses fresh advertisements and verifies identity by ANT ID or serial.
     private function pairedDeviceStrictMatch(slot as Number, name as String?) as Boolean {
         if (name == null || name.equals("")) { return false; }
         if (bleNameMatchesAnyGarminEntryStrict(slot, name)) {
@@ -967,6 +1414,9 @@ class BleBatteryManager {
     }
 
     private function tryClaimPaired(slot as Number, device as BluetoothLowEnergy.Device, typeSvc as BluetoothLowEnergy.Uuid?) as Boolean {
+        // A paired Device alone cannot prove it is the saved BLE identity.
+        // Native selections must pass the fresh ScanResult identity check.
+        if (requiresSensorSelection(slot) || mSelectedResults[slot] != null) { return false; }
         if (!mWant[slot] || !needsDevice(slot)) { return false; }
         var battSvc = null;
         var typed = null;
@@ -1020,9 +1470,10 @@ class BleBatteryManager {
     }
 
     private function startScanning() as Void {
-        if (!mProfileRegistered || mInner == null) { return; }
+        if (!mProfileRegistered) { return; }
+        if (SensorBatteryPairingInfo.isNativeScanActive()) { return; }
         var slot = activeSlot();
-        if (slot < 0) { return; }
+        if (slot < 0 || requiresSensorSelection(slot)) { return; }
 
         try {
             BluetoothLowEnergy.setScanState(BluetoothLowEnergy.SCAN_STATE_SCANNING);
@@ -1041,11 +1492,6 @@ class BleBatteryManager {
         }
     }
 
-    private function tryReconnectCached(slot as Number) as Boolean {
-        // Stale ScanResult + pairDevice can hard-crash — only defer from live scan callback
-        return false;
-    }
-
     protected function processPendingPair() as Void {
         if (mPendingPairSlot < 0 || mPendingPairResult == null) { return; }
         if (mPairingSlot >= 0) { return; }
@@ -1058,19 +1504,38 @@ class BleBatteryManager {
         if (!mWant[slot] || !needsDevice(slot)) { return; }
         if (mPhase != phaseForSlot(slot)) { return; }
         if (activeSlot() != slot) { return; }
+        if (mTickCount - mPhaseStartTick >= sampleTimeout(slot)) { return; }
+        if (requiresSensorSelection(slot)) { return; }
+        if (mSelectedAttempt[slot] && !matchesSelectedSensor(slot, result)) { return; }
+        if (mRejectSelectedUnsecured[slot]) { return; }
+        if (name.equals("")) { name = mSelectedNames[slot]; }
+        if (slot == DEV_DI2) {
+            mDi2ScanName = name;
+            mDeviceName[slot] = name;
+        }
+        var secureBond = false;
+        try {
+            secureBond = configureSecureBonding(slot);
+        } catch (exSecurity) {
+            restoreDefaultConnectionStrategy();
+            mRejectSelectedUnsecured[slot] = true;
+            recoverFailedPair(slot, "bond:" + exSecurity.getErrorMessage());
+            return;
+        }
         try {
             if (slot == DEV_DI2) {
-                mCachedScanResult[slot] = result;
                 mDi2ProbeScanResult = result;
                 mDi2ProbeIdMatch = matchesScanIdentity(DEV_DI2, result);
                 mDi2SerialReadAttempts = 0;
             }
             var device = pairScanResult(result);
+            if (secureBond) { restoreDefaultConnectionStrategy(); }
             if (device == null) {
+                markOpenIfUnconfirmed(slot);
                 recoverFailedPair(slot, "pair:no device");
                 return;
             }
-            if (slot == DEV_HRM || slot == DEV_PM) { mDeviceName[slot] = name; }
+            if (!name.equals("")) { mDeviceName[slot] = name; }
             mDevices[slot] = device;
             mPairingSlot = slot;
             mDevState[slot] = DS_PAIRING;
@@ -1082,11 +1547,51 @@ class BleBatteryManager {
                 markIdentityTrusted(slot);
             }
         } catch (ex) {
-            if (slot == DEV_DI2) {
-                mCachedScanResult[slot] = null;
-            }
+            restoreDefaultConnectionStrategy();
+            markOpenIfUnconfirmed(slot);
             recoverFailedPair(slot, "pair:" + ex.getErrorMessage());
         }
+    }
+
+    private function configureSecureBonding(slot as Number) as Boolean {
+        if (!mSelectedAttempt[slot] || mSelectionSecurity[slot] != SECURITY_NEW_SELECTION) { return false; }
+        if (selectedIsBonded(slot)) { markBonded(slot); return false; }
+        if (!(BluetoothLowEnergy has :setConnectionStrategy)) { return false; }
+        try {
+            // Persist before asking Garmin to enroll, so a restart cannot prompt again.
+            mSelectionSecurity[slot] = SECURITY_ENROLLMENT_PENDING;
+            mBondPending[slot] = true;
+            mBondRequested[slot] = true;
+            updateSelectionSecurity(slot, SECURITY_ENROLLMENT_PENDING);
+            BluetoothLowEnergy.setConnectionStrategy(BluetoothLowEnergy.CONNECTION_STRATEGY_SECURE_PAIR_BOND);
+            mSecureStrategyActive[slot] = true;
+            return true;
+        } catch (ex) {
+            markOpenIfUnconfirmed(slot);
+            restoreDefaultConnectionStrategy();
+            return false;
+        }
+    }
+
+    private function selectedIsBonded(slot as Number) as Boolean {
+        if (mSelectedResults[slot] == null || !(BluetoothLowEnergy has :getBondedDevices)) { return false; }
+        try {
+            var bonded = BluetoothLowEnergy.getBondedDevices();
+            var candidate = bonded.next();
+            while (candidate != null) {
+                try {
+                    var result = candidate as BluetoothLowEnergy.ScanResult;
+                    if (result.isSameDevice(mSelectedResults[slot] as BluetoothLowEnergy.ScanResult)) { return true; }
+                } catch (exCandidate) {}
+                candidate = bonded.next();
+            }
+        } catch (ex) {}
+        return false;
+    }
+
+    private function restoreDefaultConnectionStrategy() as Void {
+        if (!(BluetoothLowEnergy has :setConnectionStrategy)) { return; }
+        try { BluetoothLowEnergy.setConnectionStrategy(BluetoothLowEnergy.CONNECTION_STRATEGY_DEFAULT); } catch (ex) {}
     }
 
     protected function pairScanResult(result as BluetoothLowEnergy.ScanResult) as BluetoothLowEnergy.Device? {
@@ -1101,7 +1606,6 @@ class BleBatteryManager {
         mIdentityTrusted[slot] = false;
         if (slot == DEV_HRM || slot == DEV_PM) { resetScanCandidate(); }
         if (slot == DEV_DI2) {
-            mCachedScanResult[slot] = null;
             mDi2ProbeScanResult = null;
             mDi2ProbeIdMatch = false;
         }
@@ -1114,55 +1618,37 @@ class BleBatteryManager {
         return st == DS_IDLE || st == DS_DISCONNECTED;
     }
 
-    private function hasShimanoManuf(result as BluetoothLowEnergy.ScanResult) as Boolean {
-        try {
-            return result.getManufacturerSpecificData(1098) != null;
-        } catch (ex) {}
-        return false;
-    }
-
-    private function scanUuidFlags(result as BluetoothLowEnergy.ScanResult) as Array<Boolean> {
-        var flags = [false, false, false] as Array<Boolean>;
+    private function scanHrmPmFlags(result as BluetoothLowEnergy.ScanResult) as Number {
+        var flags = 0;
         try {
             var uuids = result.getServiceUuids();
-            var item = uuids.next();
-            while (item != null) {
-                var u = item as BluetoothLowEnergy.Uuid;
-                if (mHrmSvcUuid != null && u.equals(mHrmSvcUuid)) { flags[DEV_HRM] = true; }
-                if (mPmSvcUuid != null && u.equals(mPmSvcUuid)) { flags[DEV_PM] = true; }
-                if (mShimanoBleUuid != null && u.equals(mShimanoBleUuid)) { flags[DEV_DI2] = true; }
-                item = uuids.next();
+            for (var item = uuids.next(); item != null; item = uuids.next()) {
+                var uuid = item as BluetoothLowEnergy.Uuid;
+                if (mHrmSvcUuid != null && uuid.equals(mHrmSvcUuid)) { flags = flags | (1 << DEV_HRM); }
+                if (mPmSvcUuid != null && uuid.equals(mPmSvcUuid)) { flags = flags | (1 << DEV_PM); }
             }
         } catch (ex) {}
         return flags;
     }
 
-    private function scanHasShimanoAdvUuid(result as BluetoothLowEnergy.ScanResult) as Boolean {
-        if (mShimanoAdvUuid == null) { return false; }
-        try {
-            var uuids = result.getServiceUuids();
-            var item = uuids.next();
-            while (item != null) {
-                if ((item as BluetoothLowEnergy.Uuid).equals(mShimanoAdvUuid)) {
-                    return true;
-                }
-                item = uuids.next();
-            }
-        } catch (ex) {}
-        return false;
-    }
-
     private function identifyDevice(result as BluetoothLowEnergy.ScanResult) as Number {
-        if (slotWanted(DEV_DI2) && needsDevice(DEV_DI2) && isShimanoScanResult(result)) {
-            return DEV_DI2;
+        if (slotWanted(DEV_DI2) && needsDevice(DEV_DI2)) {
+            // An explicit picker selection is already a stronger identity
+            // check than Shimano advertisement metadata, which can be absent
+            // from a fresh advertisement for the same Di2.
+            if (mSelectedAttempt[DEV_DI2] && matchesSelectedSensor(DEV_DI2, result)) {
+                return DEV_DI2;
+            }
+            if (isShimanoScanResult(result)) { return DEV_DI2; }
         }
-        var flags = scanUuidFlags(result);
-        if (flags[DEV_HRM] && mWant[DEV_HRM] && needsDevice(DEV_HRM)) { return DEV_HRM; }
-        if (flags[DEV_PM] && mWant[DEV_PM] && needsDevice(DEV_PM)) { return DEV_PM; }
+        var flags = scanHrmPmFlags(result);
+        if ((flags & (1 << DEV_HRM)) != 0 && mWant[DEV_HRM] && needsDevice(DEV_HRM)) { return DEV_HRM; }
+        if ((flags & (1 << DEV_PM)) != 0 && mWant[DEV_PM] && needsDevice(DEV_PM)) { return DEV_PM; }
         return -1;
     }
 
-    function onScanChanged(scanState as BluetoothLowEnergy.ScanState, status as BluetoothLowEnergy.Status) as Void {
+    function onScanStateChange(scanState as BluetoothLowEnergy.ScanState, status as BluetoothLowEnergy.Status) as Void {
+        if (!mProfileRegistered) { return; }
 
         if (scanState != BluetoothLowEnergy.SCAN_STATE_SCANNING) {
             mPendingPairSlot = -1;
@@ -1189,16 +1675,6 @@ class BleBatteryManager {
                 }
             } catch (exRej) {}
         }
-        try {
-            var name = result.getDeviceName();
-            if (name != null && !name.equals("")) {
-                for (var i = 0; i < mRejectedDeviceNames.size(); i++) {
-                    if (mRejectedDeviceNames[i].equals(name)) {
-                        return true;
-                    }
-                }
-            }
-        } catch (ex) {}
         return false;
     }
 
@@ -1216,16 +1692,6 @@ class BleBatteryManager {
         if (slot < 0 || slot >= DEV_COUNT) { return; }
         mCandIdCount[slot] = 0;
         mGarminNameCount[slot] = 0;
-        // Keep mMatchBleAddr — Di2 MAC from SensorInfo / storage must survive per-tick ID refresh
-    }
-
-    // Di2 BLE identity: ANT serial in ad name at scan, or Device Info 0x2a25 after connect.
-    function addBleAddress(slot as Number, addr as ByteArray) as Void {
-        // Legacy — Di2 no longer pairs on MAC (unreliable on Edge 530 scan)
-    }
-
-    function hasBleAddress(slot as Number) as Boolean {
-        return false;
     }
 
     private function loadStoredDi2Serial() as Void {
@@ -1389,7 +1855,7 @@ class BleBatteryManager {
         return false;
     }
 
-    // PM/HRM: ANT ID in BLE ad name. Di2: stored MAC via matchesScanIdentity only.
+    // PM/HRM: ANT ID in BLE advertisement name. Di2 pairing uses fresh scans.
     private function matchesSlotIdentity(slot as Number, name as String?) as Boolean {
         if (slot == DEV_DI2) {
             return false;
@@ -1444,7 +1910,7 @@ class BleBatteryManager {
         return false;
     }
 
-    function onScanResult(scanResults as BluetoothLowEnergy.Iterator) as Void {
+    function onScanResults(scanResults as BluetoothLowEnergy.Iterator) as Void {
         if (!mProfileRegistered) { return; }
         try {
             onScanResultInner(scanResults);
@@ -1468,54 +1934,37 @@ class BleBatteryManager {
         var bestIdEntry = -1;
         var bestSignalResult = null;
         var bestSignalRssi = -999;
+        var bestSelectedResult = null;
+        var bestSelectedRssi = -999;
         var batchHasRegAntId = false;
 
-        var sr = scanResults.next();
-        while (sr != null) {
+        for (var sr = scanResults.next(); sr != null; sr = scanResults.next()) {
             var result = sr as BluetoothLowEnergy.ScanResult;
             mScanDeviceCount++;
 
-            if (mDebugVerbose) {
-                var info = "#" + mScanDeviceCount;
-                try {
-                    var name = result.getDeviceName();
-                    if (name != null && !name.equals("")) {
-                        info = info + " " + name;
-                    }
-                } catch (ex) {}
-                try {
-                    var uuids = result.getServiceUuids();
-                    var item = uuids.next();
-                    while (item != null) {
-                        var u = item as BluetoothLowEnergy.Uuid;
-                        var s = u.toString();
-                        info = info + " " + s.substring(4, 8);
-                        item = uuids.next();
-                    }
-                } catch (ex2) {}
-                mLastScanInfo = info;
-            }
-
             var slot = identifyDevice(result);
+            if (slot >= 0 && mSelectedAttempt[slot] && !matchesSelectedSensor(slot, result)) { slot = -1; }
+            if (slot >= 0 && mRejectSelectedUnsecured[slot] && matchesSelectedSensor(slot, result)) { slot = -1; }
             if (slot >= 0) {
                 var dn = scanBleNameFromResult(result);
-                try {
-                    if (slot == DEV_DI2) {
-                        mDi2ScanName = dn;
+                var explicitlySelected = mSelectedAttempt[slot] && matchesSelectedSensor(slot, result);
+                if (slot == target && mPairingSlot < 0 && (explicitlySelected || !isRejectedDevice(result))) {
+                    if (explicitlySelected) {
+                        var selectedRssi = -999;
+                        try { selectedRssi = result.getRssi(); } catch (exSelectedRssi) {}
+                        if (bestSelectedResult == null || selectedRssi > bestSelectedRssi) {
+                            bestSelectedRssi = selectedRssi;
+                            bestSelectedResult = result;
+                        }
                     }
-                    if (slot == DEV_DI2 && !dn.equals("") && mDeviceName[slot].equals("")) {
-                        mDeviceName[slot] = dn;
-                    }
-                } catch (ex) {}
-                if (slot == target && mPairingSlot < 0 && !isRejectedDevice(result)) {
                     if (bleNameContainsAnyRegisteredGarminAntId(slot, dn)) {
                         batchHasRegAntId = true;
                     }
                     var rssi = -999;
                     try { rssi = result.getRssi(); } catch (exRssi) {}
                     var matchInfo = bestEntryMatchForBleName(slot, dn);
-                    var tier = matchInfo[0];
-                    var entryIdx = matchInfo[1];
+                    var tier = matchInfo >> 2;
+                    var entryIdx = (matchInfo & 0x03) - 1;
                     if (tier == MATCH_STRICT) {
                         if (isBetterScanMatch(slot, tier, rssi, entryIdx, MATCH_STRICT, bestStrictRssi, bestStrictEntry)) {
                             bestStrictRssi = rssi;
@@ -1536,7 +1985,6 @@ class BleBatteryManager {
                     }
                 }
             }
-            sr = scanResults.next();
         }
 
         if (target == DEV_DI2) {
@@ -1544,7 +1992,9 @@ class BleBatteryManager {
         }
 
         var bestResult = null;
-        if (bestStrictResult != null) {
+        if (bestSelectedResult != null) {
+            bestResult = bestSelectedResult;
+        } else if (bestStrictResult != null) {
             bestResult = bestStrictResult;
         } else if (bestIdResult != null) {
             bestResult = bestIdResult;
@@ -1555,6 +2005,7 @@ class BleBatteryManager {
         if (bestResult != null && mPairingSlot < 0 && mPendingPairSlot < 0) {
             mPendingPairSlot = target;
             mPendingPairResult = bestResult as BluetoothLowEnergy.ScanResult;
+            mPendingPairName = scanBleNameFromResult(bestResult as BluetoothLowEnergy.ScanResult);
         }
     }
 
@@ -1564,30 +2015,32 @@ class BleBatteryManager {
         var bestName = "";
         var bestTier = MATCH_NONE;
         var bestRssi = -999;
-        var sr = scanResults.next();
-        while (sr != null) {
+        for (var sr = scanResults.next(); sr != null; sr = scanResults.next()) {
             var result = sr as BluetoothLowEnergy.ScanResult;
             mScanDeviceCount++;
             var bleName = scanBleNameFromResult(result);
             var compatible = isSignalTypeCandidate(target, result);
+            var selected = mSelectedAttempt[target] && matchesSelectedSensor(target, result);
+            // A native picker selection already identifies this exact device.
+            // Some HRMs and power meters omit 0x180D/0x1818 from advertisements,
+            // so the selected result must remain eligible without that UUID.
+            if (selected) { compatible = true; }
+            if (mSelectedAttempt[target] && !selected) { compatible = false; }
+            if (mRejectSelectedUnsecured[target] && matchesSelectedSensor(target, result)) { compatible = false; }
             var rejected = compatible && isRejectedDevice(result);
             var rssi = -999;
             try { rssi = result.getRssi(); } catch (exRssi) {  }
-            var tier = compatible && !rejected ? bestEntryMatchForBleName(target, bleName)[0] : MATCH_NONE;
+            var tier = compatible && !rejected ? (selected ? MATCH_STRICT : bestEntryMatchForBleName(target, bleName) >> 2) : MATCH_NONE;
 
-            if (mDebugVerbose) {
-                mLastScanInfo = "#" + mScanDeviceCount + (bleName.equals("") ? "" : " " + bleName);
-            }
             if (compatible && !rejected) {
                 if (bestResult == null || isBetterHrmPmScanMatch(target, tier, rssi, bleName,
                         bestTier, bestRssi, bestName)) {
                     bestResult = result;
-                    bestName = bleName;
+                    bestName = bleName.equals("") && selected ? mSelectedNames[target] : bleName;
                     bestTier = tier;
                     bestRssi = rssi;
                 }
             }
-            sr = scanResults.next();
         }
         if (bestResult == null || (bestTier == MATCH_NONE && !allowSignalFallback(target))) { return; }
 
@@ -1597,17 +2050,33 @@ class BleBatteryManager {
         mBestScanSlot = target;
         mBestScanName = bestName;
         mBestScanTier = bestTier;
-        mBestScanRssi = bestRssi;
         mPendingPairSlot = target;
         mPendingPairResult = bestResult as BluetoothLowEnergy.ScanResult;
-        mPendingPairName = bestName;
+        mPendingPairName = scanBleNameFromResult(bestResult as BluetoothLowEnergy.ScanResult);
+        if (mPendingPairName.equals("") && mSelectedAttempt[target] && matchesSelectedSensor(target,
+                bestResult as BluetoothLowEnergy.ScanResult)) {
+            mPendingPairName = mSelectedNames[target];
+        }
     }
 
-    function onConnectionChanged(device as BluetoothLowEnergy.Device, state as BluetoothLowEnergy.ConnectionState) as Void {
+    function onConnectedStateChanged(device as BluetoothLowEnergy.Device, state as BluetoothLowEnergy.ConnectionState) as Void {
+        if (!mProfileRegistered || mMgrState == MGR_OFF) {
+            if (state == BluetoothLowEnergy.CONNECTION_STATE_CONNECTED) {
+                try { BluetoothLowEnergy.unpairDevice(device); } catch (ex) {}
+            }
+            return;
+        }
         if (state == BluetoothLowEnergy.CONNECTION_STATE_CONNECTED) {
             var slot = mPairingSlot;
             if (slot < 0 || (mDevices[slot] != null && mDevices[slot] != device)) {
                 try { BluetoothLowEnergy.unpairDevice(device); } catch (ex) {}
+                return;
+            }
+            if (activeSlot() != slot || mTickCount - mPhaseStartTick >= sampleTimeout(slot)) {
+                mPairingSlot = -1;
+                mDevices[slot] = null;
+                mDevState[slot] = DS_DISCONNECTED;
+                try { BluetoothLowEnergy.unpairDevice(device); } catch (exLate) {}
                 return;
             }
             mPairingSlot = -1;
@@ -1619,10 +2088,12 @@ class BleBatteryManager {
             }
             try {
                 var devName = device.getName();
-                if (devName != null && !devName.equals("") && mDeviceName[slot].equals("")) {
-                    mDeviceName[slot] = devName;
+                if (devName != null && !devName.equals("")) {
+                    if (mDeviceName[slot].equals("")) { mDeviceName[slot] = devName; }
+                    if (slot == DEV_DI2 && mDi2ScanName.equals("")) { mDi2ScanName = devName; }
                 }
             } catch (ex) {}
+            requestBondIfNeeded(device, slot);
             subscribeToServices(device, slot);
             return;
         }
@@ -1632,7 +2103,14 @@ class BleBatteryManager {
             try { BluetoothLowEnergy.unpairDevice(device); } catch (ex) {}
             return;
         }
+        if ((BluetoothLowEnergy has :CONNECTION_STATE_REJECTED) &&
+                state == BluetoothLowEnergy.CONNECTION_STATE_REJECTED && mSelectedAttempt[slot]) {
+            markSecurityBlocked(slot, "connection rejected");
+        }
         if (mPairingSlot == slot) { mPairingSlot = -1; }
+        if (state == BluetoothLowEnergy.CONNECTION_STATE_DISCONNECTED && activeSlot() == slot) {
+            mErrorMsg = "conn:disconnected";
+        }
         try { BluetoothLowEnergy.unpairDevice(device); } catch (ex) {}
         mDevices[slot] = null;
         mBatteryChars[slot] = null;
@@ -1641,93 +2119,96 @@ class BleBatteryManager {
         mIdentityTrusted[slot] = false;
     }
 
-    private function subscribeToServices(device as BluetoothLowEnergy.Device, slot as Number) as Void {
-        mSubscribingSlot = slot;
-        mBattSvcFound = false;
-        mBattCharFound = false;
-        if (mDebugVerbose) {
-            mSubResult = "s" + slot;
-            try {
-                var svcIter = device.getServices();
-                var svc = svcIter.next();
-                var svcList = "";
-                while (svc != null) {
-                    var svcObj = svc as BluetoothLowEnergy.Service;
-                    var uStr = svcObj.getUuid().toString();
-                    svcList = svcList + " " + uStr.substring(4, 8);
-                    svc = svcIter.next();
-                }
-                mServiceDiscoveryResult = "Svcs:" + (svcList.equals("") ? " none" : svcList);
-            } catch (ex) {
-                mServiceDiscoveryResult = "Svcs:err";
+    function onEncryptionStatus(device as BluetoothLowEnergy.Device, status as BluetoothLowEnergy.Status) as Void {
+        if (!mProfileRegistered || mMgrState == MGR_OFF) { return; }
+        var slot = findDeviceSlot(device);
+        if (slot < 0 || !mSelectedAttempt[slot] || activeSlot() != slot ||
+                mTickCount - mPhaseStartTick >= sampleTimeout(slot)) { return; }
+        if (status == BluetoothLowEnergy.STATUS_SUCCESS) {
+            if (selectedIsBonded(slot) || (device has :isBonded && device.isBonded())) {
+                markBonded(slot);
             }
-        } else {
-            mSubResult = "";
-            mServiceDiscoveryResult = "";
-        }
-
-        if (slot == DEV_DI2) {
-            mDi2SerialReadAttempts = 0;
-            if (requestDi2SerialRead(device)) {
-                return;
-            }
-            if (mDi2ProbeIdMatch || di2ScanNameMatchesAnt()) {
-                markIdentityTrusted(DEV_DI2);
-                continueDi2BatterySubscribe(device, DEV_DI2);
-                return;
-            }
-            rejectDi2Probe();
             return;
         }
-
-        try {
-            var battSvc = device.getService(mBatterySvcUuid);
-            if (battSvc != null) {
-                mBattSvcFound = true;
-                if (mDebugVerbose) { mSubResult = mSubResult + " bSvc"; }
-                var battChar = battSvc.getCharacteristic(mBatteryCharUuid);
-                if (battChar != null) {
-                    mBattCharFound = true;
-                    if (mDebugVerbose) { mSubResult = mSubResult + " bChr"; }
-                    mBatteryChars[slot] = battChar;
-                    try {
-                        battChar.requestRead();
-                    } catch (ex) {
-                        if (mDebugVerbose) { mSubResult = mSubResult + " rdE"; }
-                    }
-                }
-            } else if (mDebugVerbose) {
-                mSubResult = mSubResult + " noBSvc";
-            }
-        } catch (ex) {
-            if (mDebugVerbose) { mSubResult = mSubResult + " battE"; }
+        var code = status.toString();
+        if ((BluetoothLowEnergy has :STATUS_ENCRYPTION_PEER_KEYS_LOST) && status == BluetoothLowEnergy.STATUS_ENCRYPTION_PEER_KEYS_LOST) {
+            markSecurityBlocked(slot, "bond keys lost");
+        } else if ((BluetoothLowEnergy has :STATUS_ENCRYPTION_SECURITY_INSUFFICIENT) && status == BluetoothLowEnergy.STATUS_ENCRYPTION_SECURITY_INSUFFICIENT) {
+            markSecurityBlocked(slot, "bond security failed");
+        } else if (mSelectionSecurity[slot] == SECURITY_ENROLLMENT_PENDING || mSelectionSecurity[slot] == SECURITY_NEW_SELECTION) {
+            // A bond attempt failed, but the live connection may still allow an open read.
+            // Keep enrollment pending until a successful read or sample timeout proves the fallback.
+            mBondPending[slot] = false;
+            mErrorMsg = "bond:" + code;
         }
-
-        finishSubscribe();
     }
 
-    private function continueDi2BatterySubscribe(device as BluetoothLowEnergy.Device, slot as Number) as Void {
+    private function requestBondIfNeeded(device as BluetoothLowEnergy.Device, slot as Number) as Void {
+        if (!mSelectedAttempt[slot]) { return; }
+        try {
+            if ((device has :isBonded && device.isBonded()) || selectedIsBonded(slot)) { markBonded(slot); return; }
+            if (mSelectionSecurity[slot] == SECURITY_BONDED || mSelectionSecurity[slot] == SECURITY_OPEN ||
+                    mSelectionSecurity[slot] == SECURITY_BLOCKED || mBondRequested[slot]) { return; }
+            if (mSecureStrategyActive[slot]) { return; }
+            if (mSelectionSecurity[slot] != SECURITY_NEW_SELECTION) { return; }
+            if (device has :requestBond) {
+                mSelectionSecurity[slot] = SECURITY_ENROLLMENT_PENDING;
+                mBondPending[slot] = true;
+                mBondRequested[slot] = true;
+                updateSelectionSecurity(slot, SECURITY_ENROLLMENT_PENDING);
+                device.requestBond();
+            } else {
+                markOpenIfUnconfirmed(slot);
+            }
+        } catch (ex) {
+            // Some peripherals reject bonding but still permit a battery read.
+            mErrorMsg = "bond:" + ex.getErrorMessage();
+            markOpenIfUnconfirmed(slot);
+        }
+    }
+
+    private function subscribeToServices(device as BluetoothLowEnergy.Device, slot as Number) as Void {
+        mSubscribingSlot = slot;
+        if (slot == DEV_DI2) {
+            mDi2SerialReadAttempts = 0;
+            if (mSelectedAttempt[slot]) {
+                markIdentityTrusted(DEV_DI2);
+                mDi2SerialPending = requestDi2SerialRead(device);
+                requestBatteryRead(device, DEV_DI2);
+                return;
+            }
+            if (requestDi2SerialRead(device)) { return; }
+            if (mDi2ProbeIdMatch || di2ScanNameMatchesAnt()) {
+                markIdentityTrusted(DEV_DI2);
+                requestBatteryRead(device, DEV_DI2);
+            } else {
+                rejectDi2Probe();
+            }
+            return;
+        }
+        requestBatteryRead(device, slot);
+    }
+
+    private function requestBatteryRead(device as BluetoothLowEnergy.Device, slot as Number) as Void {
         try {
             var battSvc = device.getService(mBatterySvcUuid);
             if (battSvc != null) {
-                mBattSvcFound = true;
-                if (mDebugVerbose) { mSubResult = mSubResult + " bSvc"; }
                 var battChar = battSvc.getCharacteristic(mBatteryCharUuid);
                 if (battChar != null) {
-                    mBattCharFound = true;
-                    if (mDebugVerbose) { mSubResult = mSubResult + " bChr"; }
                     mBatteryChars[slot] = battChar;
                     try {
                         battChar.requestRead();
-                    } catch (ex) {
-                        if (mDebugVerbose) { mSubResult = mSubResult + " rdE"; }
+                    } catch (exRead) {
+                        mErrorMsg = "read:request";
                     }
+                } else {
+                    mErrorMsg = "service:battery char missing";
                 }
-            } else if (mDebugVerbose) {
-                mSubResult = mSubResult + " noBSvc";
+            } else {
+                mErrorMsg = "service:battery missing";
             }
         } catch (ex) {
-            if (mDebugVerbose) { mSubResult = mSubResult + " battE"; }
+            mErrorMsg = "service:" + ex.getErrorMessage();
         }
         finishSubscribe();
     }
@@ -1785,8 +2266,11 @@ class BleBatteryManager {
         for (var i = 0; i < len; i++) {
             var ch = s.substring(i, i + 1);
             if (ch != null && charIsDigitStr(ch)) {
-                found = true;
-                acc = acc * 10 + ch.toNumber();
+                var digit = ch.toNumber();
+                if (digit != null) {
+                    found = true;
+                    acc = acc * 10 + (digit as Number);
+                }
             }
         }
         return found ? acc : 0;
@@ -1801,7 +2285,7 @@ class BleBatteryManager {
             mSerialChars[DEV_DI2] = serialChar;
             serialChar.requestRead();
             mDi2SerialReadAttempts++;
-            if (mDebugVerbose) { mSubResult = mSubResult + " ser"; }
+            mDi2SerialPending = true;
             return true;
         } catch (ex) {}
         return false;
@@ -1809,7 +2293,11 @@ class BleBatteryManager {
 
     private function addDi2RejectedScan(result as BluetoothLowEnergy.ScanResult) as Void {
         if (mDi2RejectedScans.size() >= DI2_REJECTED_SCAN_MAX) {
-            mDi2RejectedScans = mDi2RejectedScans.slice(1, DI2_REJECTED_SCAN_MAX) as Array<BluetoothLowEnergy.ScanResult>;
+            for (var i = 1; i < DI2_REJECTED_SCAN_MAX; i++) {
+                mDi2RejectedScans[i - 1] = mDi2RejectedScans[i];
+            }
+            mDi2RejectedScans[DI2_REJECTED_SCAN_MAX - 1] = result;
+            return;
         }
         mDi2RejectedScans.add(result);
     }
@@ -1836,11 +2324,27 @@ class BleBatteryManager {
         markIdentityTrusted(DEV_DI2);
         var device = mDevices[DEV_DI2];
         if (device != null) {
-            continueDi2BatterySubscribe(device, DEV_DI2);
+            requestBatteryRead(device, DEV_DI2);
         }
     }
 
     private function processDi2SerialRead(status as BluetoothLowEnergy.Status, value as Lang.ByteArray?) as Void {
+        mDi2SerialPending = false;
+        if (mSelectedAttempt[DEV_DI2]) {
+            if (status == BluetoothLowEnergy.STATUS_SUCCESS && value != null && value.size() > 0) {
+                var selectedSerial = serialStringFromValue(value);
+                if (!selectedSerial.equals("")) {
+                    mDevSerial[DEV_DI2] = selectedSerial;
+                    mSelectedBleSerials[DEV_DI2] = selectedSerial;
+                    var selectedResult = mSelectedResults[DEV_DI2];
+                    if (selectedResult != null) {
+                        BleBatteryStorage.updateSelectedBleSerial(DEV_DI2,
+                            selectedResult as BluetoothLowEnergy.ScanResult, selectedSerial);
+                    }
+                }
+            }
+            return;
+        }
         if (status == BluetoothLowEnergy.STATUS_SUCCESS && value != null && value.size() > 0) {
             completeDi2SerialRead(serialStringFromValue(value));
             return;
@@ -1852,7 +2356,7 @@ class BleBatteryManager {
         if (mDi2ProbeIdMatch || di2ScanNameMatchesAnt()) {
             markIdentityTrusted(DEV_DI2);
             if (device != null) {
-                continueDi2BatterySubscribe(device, DEV_DI2);
+                requestBatteryRead(device, DEV_DI2);
             }
             return;
         }
@@ -1867,20 +2371,41 @@ class BleBatteryManager {
         mSubscribingSlot = -1;
     }
 
-    function onCharRead(char as BluetoothLowEnergy.Characteristic, status as BluetoothLowEnergy.Status, value as Lang.ByteArray?) as Void {
-
+    function onCharacteristicRead(char as BluetoothLowEnergy.Characteristic, status as BluetoothLowEnergy.Status, value as Lang.ByteArray) as Void {
+        if (!mProfileRegistered || mMgrState == MGR_OFF) { return; }
+        var active = activeSlot();
+        if (active >= 0 && mTickCount - mPhaseStartTick >= sampleTimeout(active)) { return; }
+        var serialSlot = findCharSlot(mSerialChars, char);
         try {
-            if (mSerialCharUuid != null && char.getUuid().equals(mSerialCharUuid)) {
+            if (serialSlot == DEV_DI2 && mSerialCharUuid != null && char.getUuid().equals(mSerialCharUuid)) {
                 processDi2SerialRead(status, value);
                 return;
             }
         } catch (exSer) {}
+        var battSlot = findCharSlot(mBatteryChars, char);
+        if ((BluetoothLowEnergy has :STATUS_GATT_INSUFFICIENT_AUTHENTICATION_FAIL) &&
+                status == BluetoothLowEnergy.STATUS_GATT_INSUFFICIENT_AUTHENTICATION_FAIL && battSlot >= 0 && mSelectedAttempt[battSlot]) {
+            markSecurityBlocked(battSlot, "BLE authentication failed");
+            return;
+        }
+        if ((BluetoothLowEnergy has :STATUS_GATT_INSUFFICIENT_ENCRYPTION_FAIL) &&
+                status == BluetoothLowEnergy.STATUS_GATT_INSUFFICIENT_ENCRYPTION_FAIL && battSlot >= 0 && mSelectedAttempt[battSlot]) {
+            markSecurityBlocked(battSlot, "BLE encryption failed");
+            return;
+        }
+        if (battSlot >= 0 && status != BluetoothLowEnergy.STATUS_SUCCESS) {
+            mErrorMsg = "read:" + status.toString();
+            return;
+        }
         if (status == BluetoothLowEnergy.STATUS_SUCCESS && value != null) {
             processValue(char, value);
         }
     }
 
-    function onCharChanged(char as BluetoothLowEnergy.Characteristic, value as Lang.ByteArray) as Void {
+    function onCharacteristicChanged(char as BluetoothLowEnergy.Characteristic, value as Lang.ByteArray) as Void {
+        if (!mProfileRegistered || mMgrState == MGR_OFF) { return; }
+        var active = activeSlot();
+        if (active >= 0 && mTickCount - mPhaseStartTick >= sampleTimeout(active)) { return; }
         processValue(char, value);
     }
 
@@ -1896,14 +2421,7 @@ class BleBatteryManager {
     private function processValue(char as BluetoothLowEnergy.Characteristic, value as Lang.ByteArray) as Void {
         var serialSlot = findCharSlot(mSerialChars, char);
         if (serialSlot >= 0) {
-            var s = "";
-            for (var i = 0; i < value.size(); i++) {
-                var b = value[i] & 0xFF;
-                if (b >= 0x20 && b < 0x7F) {
-                    s = s + b.toChar().toString();
-                }
-            }
-            mDevSerial[serialSlot] = s;
+            mDevSerial[serialSlot] = serialStringFromValue(value);
             return;
         }
 
@@ -1914,25 +2432,30 @@ class BleBatteryManager {
     }
 
     private function processBatteryValue(slot as Number, value as Lang.ByteArray) as Void {
-        if (!isNameMatch(slot)) { return; }
+        if (slot < 0 || slot >= DEV_COUNT || activeSlot() != slot ||
+                mTickCount - mPhaseStartTick >= sampleTimeout(slot)) { return; }
+        if (!isNameMatch(slot)) {
+            return;
+        }
         if (value.size() < 1) { return; }
         var pct = value[0] & 0xFF;
         if (pct > 100) { return; }
         mDevBatteryPct[slot] = pct;
         mBatteryRead[slot] = true;
+        mBatterySourceName[slot] = mDeviceName[slot];
+        if (mSelectedAttempt[slot] && mSelectionSecurity[slot] == SECURITY_ENROLLMENT_PENDING) {
+            if (selectedIsBonded(slot)) { markBonded(slot); }
+            else { markOpenIfUnconfirmed(slot); }
+        }
         if (slot == DEV_HRM || slot == DEV_PM) {
             mBatterySourceName[slot] = mDeviceName[slot];
             mFallbackBattery[slot] = mLiveAntTarget[slot] > 0
                 ? !nameMatchesLiveAntTarget(slot, mDeviceName[slot])
-                : bestEntryMatchForBleName(slot, mDeviceName[slot])[0] < MATCH_ID;
+                : (bestEntryMatchForBleName(slot, mDeviceName[slot]) >> 2) < MATCH_ID;
         }
         if (slot != DEV_HRM) {
             mRetryCount[slot] = 0;
             mNeedsRefresh[slot] = false;
-            // Drop session ScanResult once battery is known (not in refresh/pairing window)
-            if (mDevState[slot] != DS_PAIRING && mDevState[slot] != DS_SUBSCRIBING) {
-                clearCachedScanResult(slot);
-            }
         }
         if (slot == DEV_DI2 && !mSensorsScanned && mStoredName[slot].equals("") && !mDeviceName[slot].equals("")) {
             storeDeviceName(slot, mDeviceName[slot]);
@@ -1956,30 +2479,16 @@ class BleBatteryManager {
     }
 
     private function isNameMatch(slot as Number) as Boolean {
-        // Pairing already validated by ID / MAC / service UUID — getName() often null or renamed
+        // Pairing identity is validated before reading; device names can be null or renamed.
         if (mIdentityTrusted[slot]) {
             return true;
         }
-        var current = mDeviceName[slot];
         if (slot == DEV_HRM || slot == DEV_PM) {
-            if (mDevState[slot] == DS_ACTIVE || mDevState[slot] == DS_SUBSCRIBING) {
-                markIdentityTrusted(slot);
-                return true;
-            }
-            if (!hasAntIds(slot)) {
-                markIdentityTrusted(slot);
-                return true;
-            }
-            if (nameMatchesAnyAntId(slot, current)) {
-                markIdentityTrusted(slot);
-                return true;
-            }
-            // Connected via UUID fallback — name may not include ANT id suffix
             markIdentityTrusted(slot);
             return true;
         }
         // Di2: verified via ANT serial (Device Info 0x2a25 or scan name id match)
-        if (mIdentityTrusted[slot] || !mDevSerial[slot].equals("")) {
+        if (!mDevSerial[slot].equals("")) {
             markIdentityTrusted(slot);
             return true;
         }
@@ -1996,36 +2505,37 @@ class BleBatteryManager {
         return -1;
     }
 
-    private function clearCachedScanResult(slot as Number) as Void {
-        if (slot == DEV_DI2) {
-            mCachedScanResult[slot] = null;
-        }
-    }
-
     function getDi2BatteryPercent() as Number { return mDevBatteryPct[DEV_DI2]; }
-    function getDi2ScanName() as String { return mDi2ScanName; }
     function getHrmBatteryPercent() as Number { return mDevBatteryPct[DEV_HRM]; }
     function getPmBatteryPercent() as Number { return mDevBatteryPct[DEV_PM]; }
     function isPmBleExhausted() as Boolean { return mRetryCount[DEV_PM] >= MAX_RETRIES; }
     function getScanDeviceCount() as Number { return mScanDeviceCount; }
     function getErrorMsg() as String { return mErrorMsg; }
+    function getSelectionPrompt(slot as Number) as String {
+        return requiresSensorSelection(slot) ? "Select BLE sensor" : "";
+    }
     function getHrmDeviceName() as String { return mDeviceName[DEV_HRM]; }
     function getDi2DeviceName() as String { return mDeviceName[DEV_DI2]; }
     function getPmDeviceName() as String { return mDeviceName[DEV_PM]; }
     function getStoredDi2Name() as String { return mStoredName[DEV_DI2]; }
-    function getDeviceSerial(slot as Number) as String {
+    // Di2 ads often have no name. Keep observed BLE identity separate from ANT candidates.
+    function getDi2PairDebugLabel() as String {
+        var attemptedName = mDi2ScanName;
+        return !attemptedName.equals("") && !attemptedName.equals("(null)") ? attemptedName : "";
+    }
+
+    function getObservedBleSerial(slot as Number) as String {
         if (slot < 0 || slot >= DEV_COUNT) { return ""; }
         return mDevSerial[slot];
     }
 
-    // Di2 ads often have no name — prefer BLE Device Info SN, else first candidate ANT id
-    function getDi2PairDebugLabel() as String {
-        if (!mDevSerial[DEV_DI2].equals("")) { return "SN" + mDevSerial[DEV_DI2]; }
-        var n = mDeviceName[DEV_DI2];
-        if (!n.equals("") && !n.equals("(null)")) { return n; }
-        if (!mDi2ScanName.equals("") && !mDi2ScanName.equals("(null)")) { return mDi2ScanName; }
-        if (mCandIdCount[DEV_DI2] > 0) {
-            return "SN" + mCandIds[DEV_DI2 * MAX_CAND_IDS].toString();
+    function getSelectedSensorName(slot as Number) as String {
+        if (slot < 0 || slot >= DEV_COUNT) { return ""; }
+        if (!mSelectedNames[slot].equals("")) { return mSelectedNames[slot]; }
+        if (slot == DEV_DI2) {
+            var serial = mSelectedBleSerials[slot];
+            if (serial.equals("")) { serial = mDevSerial[slot]; }
+            if (!serial.equals("")) { return "SN:DI2:" + serial; }
         }
         return "";
     }
@@ -2059,39 +2569,27 @@ class BleBatteryManager {
         return s;
     }
 
-    // HRM/PM names belong to the battery that was actually accepted. Di2 keeps
-    // its legacy paired-name behavior.
+    // Display the source captured with the last successful battery read.
     function getPreferredDisplayName(slot as Number) as String {
         if (slot < 0 || slot >= DEV_COUNT) { return ""; }
-        if (slot == DEV_HRM || slot == DEV_PM) {
-            var sourceName = mBatterySourceName[slot];
-            if (sourceName.equals("")) { return ""; }
+        var sourceName = mBatterySourceName[slot];
+        if (!sourceName.equals("")) {
+            if (slot == DEV_DI2) { return sourceName; }
             if (mFallbackBattery[slot]) { return sourceName; }
             var sourceBase = slot * MAX_GARM_NAMES;
             for (var j = 0; j < mGarminNameCount[slot]; j++) {
-                var sourceId = mGarminIds[sourceBase + j];
-                if (sourceId <= 0) { continue; }
-                if (nameContainsAntId(sourceName, sourceId)) {
-                    return mGarminNames[sourceBase + j];
-                }
-                var source16 = sourceId & 0xFFFF;
-                if (source16 > 0 && source16 != sourceId && nameContainsAntId(sourceName, source16)) {
+                if (garminEntryIdMatchesBle(slot, j, sourceName)) {
                     return mGarminNames[sourceBase + j];
                 }
             }
             return sourceName;
         }
+        if (slot == DEV_DI2) { return ""; }
         var bleName = mDeviceName[slot];
         if (!bleName.equals("") && mGarminNameCount[slot] > 0) {
             var base = slot * MAX_GARM_NAMES;
             for (var i = 0; i < mGarminNameCount[slot]; i++) {
-                var gid = mGarminIds[base + i];
-                if (gid <= 0) { continue; }
-                if (nameContainsAntId(bleName, gid)) {
-                    return mGarminNames[base + i];
-                }
-                var g16 = gid & 0xFFFF;
-                if (g16 > 0 && g16 != gid && nameContainsAntId(bleName, g16)) {
+                if (garminEntryIdMatchesBle(slot, i, bleName)) {
                     return mGarminNames[base + i];
                 }
             }
@@ -2102,18 +2600,33 @@ class BleBatteryManager {
         return bleName;
     }
 
-    function getDi2AntMatchDebug() as String { return getAntMatchDebug(DEV_DI2); }
-    function getHrmAntMatchDebug() as String { return getAntMatchDebug(DEV_HRM); }
-    function getPmAntMatchDebug() as String { return getAntMatchDebug(DEV_PM); }
+    function resetForRescan() as Void {
+        // Rescan is an explicit user request to forget current BLE choices and
+        // ask Garmin to unpair bonded devices visible to this app.
+        for (var slot = 0; slot < DEV_COUNT; slot++) {
+            clearSelectionRecord(slot);
+            mSelectedResults[slot] = null;
+            mSelectedNames[slot] = "";
+            mSelectedBleSerials[slot] = "";
+            mSelectionSecurity[slot] = SECURITY_UNCONFIRMED;
+        }
+        unpairBondedDevicesVisibleToApp();
 
-    function clearStoredNames() as Void {
         mSensorsScanned = false;
-        mRejectedDeviceNames = [] as Array<String>;
+        mDi2Needed = true;
+        mTickCount = 0;
+        mPairStartTick = 0;
+        mPhaseStartTick = 0;
+        mScanStartTick = 0;
+        mScanPauseUntilTick = 0;
+        mScanBackoff = SCAN_PAUSE;
+        mErrorMsg = "";
+        mErrorRetryTick = 0;
+        mErrorBackoff = 30;
         mDi2RejectedScans = [] as Array<BluetoothLowEnergy.ScanResult>;
         for (var i = 0; i < DEV_COUNT; i++) {
             mStoredName[i] = "";
             mDeviceName[i] = "";
-            clearCachedScanResult(i);
             mDevSerial[i] = "";
             clearCandidates(i);
             mIdentityTrusted[i] = false;
@@ -2125,21 +2638,44 @@ class BleBatteryManager {
             mLastRefreshTick[i] = 0;
             mFailedRetryTick[i] = 0;
             mFallbackBattery[i] = false;
+            mSelectedAttempt[i] = false;
+            mFallbackAttempt[i] = false;
+            mFallbackPauseUntil[i] = 0;
+            mBondRequested[i] = false;
+            mBondPending[i] = false;
+            mSecureStrategyActive[i] = false;
+            mRejectSelectedUnsecured[i] = false;
             mLastScanHadRegisteredAntId[i] = false;
             mLiveAntTarget[i] = 0;
         }
         mPendingPairName = "";
         resetScanCandidate();
-        // Di2 name + MAC; purge any legacy PM/HRM name keys from older builds
-        try { Storage.deleteValue("bleDi2Name"); } catch (ex) {}
-        try { Storage.deleteValue("bleDi2Addr"); } catch (ex) {}
-        try { Storage.deleteValue("bleDi2Serial"); } catch (exSer) {}
-        try { Storage.deleteValue("bleHrmName"); } catch (ex) {}
-        try { Storage.deleteValue("blePmName"); } catch (ex) {}
-        mMatchBleAddr[DEV_DI2] = null;
-        mPhase = bootPhase();
+        // Stored identity is cleared by BleBatteryStorage before this runtime reset.
         stop();
+        restoreDefaultConnectionStrategy();
+        mPhase = bootPhase();
         start();
+    }
+
+    private function unpairBondedDevicesVisibleToApp() as Void {
+        if (!(BluetoothLowEnergy has :getPairedDevices)) { return; }
+        try {
+            var bondedDevices = [] as Array<BluetoothLowEnergy.Device>;
+            var paired = BluetoothLowEnergy.getPairedDevices();
+            var item = paired.next();
+            while (item != null) {
+                try {
+                    var device = item as BluetoothLowEnergy.Device;
+                    if ((device has :isBonded) && device.isBonded()) {
+                        bondedDevices.add(device);
+                    }
+                } catch (exDevice) {}
+                item = paired.next();
+            }
+            for (var i = 0; i < bondedDevices.size(); i++) {
+                try { BluetoothLowEnergy.unpairDevice(bondedDevices[i]); } catch (exUnpair) {}
+            }
+        } catch (ex) {}
     }
 
     function getDevStateString(slot as Number) as String {
@@ -2182,40 +2718,4 @@ class BleBatteryManager {
         return "?";
     }
 
-    function getHrmDebugString() as String {
-        var s = getMgrStateString() + " " + getPhaseString();
-        s = s + " d" + mScanDeviceCount;
-        if (!mErrorMsg.equals("")) {
-            s = s + " E:" + mErrorMsg;
-        }
-        s = s + " " + mServiceDiscoveryResult;
-        s = s + " bat:" + (mBattSvcFound ? "Y" : "N");
-        s = s + " chr:" + (mBattCharFound ? "Y" : "N");
-        if (!mLastScanInfo.equals("")) {
-            s = s + " " + mLastScanInfo;
-        }
-        return s;
-    }
-
-    function setAntDeviceId(slot as Number, id as Number) as Void {
-        addCandidateId(slot, id);
-    }
-
-    function setAntSerialId(slot as Number, serial as Number) as Void {
-        addCandidateId(slot, serial);
-    }
-
-    // Legacy Di2 helpers
-    function setAntSerial(serial as Number) as Void {
-        addCandidateId(DEV_DI2, serial);
-    }
-
-    function setAntDeviceNumber(devNum as Number) as Void {
-        addCandidateId(DEV_DI2, devNum);
-    }
-
-    // Disabled: Garmin :bleScanResult often stale — pairDevice can hard-crash the VM.
-    function tryPairRegisteredScan(slot as Number, result as BluetoothLowEnergy.ScanResult) as Boolean {
-        return false;
-    }
 }

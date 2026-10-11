@@ -2,10 +2,10 @@ import Toybox.Activity;
 import Toybox.Ant;
 import Toybox.AntPlus;
 import Toybox.Application.Properties;
-import Toybox.Application.Storage;
 import Toybox.BluetoothLowEnergy;
 import Toybox.Graphics;
 import Toybox.Lang;
+import Toybox.Math;
 import Toybox.Sensor;
 import Toybox.System;
 import Toybox.Time;
@@ -42,7 +42,7 @@ class SensorBatteryView extends WatchUi.DataField {
     // Shifting component batteries (pre-formatted per component; reused buffer)
     private var mShiftDisplayParts as Array<String>;
     private var mShiftPartsCount as Number;
-    private var mShiftWorstStatus as AntPlus.BatteryStatusValue;
+    private var mShiftPartsColor as Graphics.ColorValue;
     private var mShiftPartsFromAnt as Boolean;
 
     // Reused onUpdate row buffers (avoid [] each paint)
@@ -52,6 +52,10 @@ class SensorBatteryView extends WatchUi.DataField {
     private var mRowCount as Number;
     private var mFontLadder as Array<Graphics.FontType>;
     private var mFontXL as WatchUi.FontResource?;
+    private var mScrollStartTick as Number;
+    private var mLayoutSignature as String;
+    private var mInCompute as Boolean;
+    private var mInOnUpdate as Boolean;
 
     // Identity feed throttle / live-ID tracking
     private const FEED_IDENTITY_INTERVAL = 15;
@@ -98,7 +102,7 @@ class SensorBatteryView extends WatchUi.DataField {
 
     // Estimation tracking indices
     // User settings
-    private var titleText as String = "Battery";
+    private const TITLE_TEXT = "Sensors";
     private var showPmBattery as Boolean = true;
     private var showShiftingBattery as Boolean = true;
     private var showVaria as Boolean = true;
@@ -131,12 +135,16 @@ class SensorBatteryView extends WatchUi.DataField {
         mPmRightVoltage = null;
         mShiftDisplayParts = [] as Array<String>;
         mShiftPartsCount = 0;
-        mShiftWorstStatus = AntPlus.BATT_STATUS_INVALID;
+        mShiftPartsColor = Graphics.COLOR_LT_GRAY;
         mShiftPartsFromAnt = false;
         mRowSortKeys = [] as Array<Number>;
         mRowTexts = [] as Array<String>;
         mRowColors = [] as Array<Graphics.ColorValue>;
         mRowCount = 0;
+        mScrollStartTick = System.getTimer();
+        mLayoutSignature = "";
+        mInCompute = false;
+        mInOnUpdate = false;
         mFontXL = null;
         mFontLadder = [
             Graphics.FONT_XTINY,
@@ -185,7 +193,6 @@ class SensorBatteryView extends WatchUi.DataField {
     }
 
     public function loadSettings() as Void {
-        titleText = getStringProp("titleText", "Battery");
         showPmBattery = getBoolProp("showPmBattery", false);
         showShiftingBattery = getBoolProp("showShiftingBattery", true);
         showVaria = getBoolProp("showVaria", true);
@@ -211,25 +218,16 @@ class SensorBatteryView extends WatchUi.DataField {
 
         var rescan = true;
         if (rescan) {
-            try { Storage.deleteValue("bleDi2Name"); } catch (ex) {}
-            try { Storage.deleteValue("bleDi2Addr"); } catch (ex) {}
-            try { Storage.deleteValue("bleDi2Serial"); } catch (exSer) {}
-            try { Storage.deleteValue("bleHrmName"); } catch (ex) {}
-            try { Storage.deleteValue("blePmName"); } catch (ex) {}
-            try { Storage.deleteValue("bleSensorsScanned"); } catch (ex) {}
             try { Properties.setValue("rescanSensors", false); } catch (ex) {}
             mDi2RegCacheValid = false;
             mNeedFullIdentityFeed = true;
             if (mBleMgr != null) {
-                mBleMgr.clearStoredNames();
+                mBleMgr.resetForRescan();
             }
         }
 
         syncSensorLifecycle();
-        if (mBleMgr != null) {
-            mBleMgr.setDebugVerbose(debugMode);
-            mNeedFullIdentityFeed = true;
-        }
+        if (mBleMgr != null) { mNeedFullIdentityFeed = true; }
     }
 
     private function getBoolProp(key as String, fallback as Boolean) as Boolean {
@@ -279,18 +277,17 @@ class SensorBatteryView extends WatchUi.DataField {
         if (needBle && mBleMgr == null) {
             try {
                 mBleMgr = new BleBatteryManager(showShiftingBattery, showHrm, showPmBattery);
-                mBleMgr.setDebugVerbose(debugMode);
                 mBleMgr.start();
             } catch (ex) {
                 mBleMgr = null;
             }
             mNeedFullIdentityFeed = true;
             mDi2RegCacheValid = false;
+        } else if (needBle && mBleMgr != null) {
+            mBleMgr.configure(showShiftingBattery, showHrm, showPmBattery);
         } else if (!needBle && mBleMgr != null) {
             mBleMgr.stop();
             mBleMgr = null;
-        } else if (mBleMgr != null) {
-            mBleMgr.setDebugVerbose(debugMode);
         }
 
         if (showVaria || showFrontLight) {
@@ -361,6 +358,15 @@ class SensorBatteryView extends WatchUi.DataField {
     }
 
     function compute(info as Activity.Info) as Void {
+        if (SensorBatteryPairingInfo.isNativeScanActive()) {
+            if (mBleMgr != null) { mBleMgr.pauseForNativePicker(); }
+            return;
+        }
+        // ANT callbacks can request a redraw while a data-field tick is still
+        // polling device status. Ignore nested ticks rather than growing the
+        // Monkey C stack through another polling/render cycle.
+        if (mInCompute) { return; }
+        mInCompute = true;
         try {
             // Release each polling stage's locals before the nested identity feed.
             // Keeping all sensor locals on the stack overflows on Edge 530.
@@ -369,6 +375,7 @@ class SensorBatteryView extends WatchUi.DataField {
             computeLightAndDeviceBatteries();
         } catch (ex) {
         }
+        mInCompute = false;
     }
 
     private function computeAntBatteries() as Void {
@@ -468,7 +475,7 @@ class SensorBatteryView extends WatchUi.DataField {
                 }
                 if (partsCount > 0) {
                     mShiftPartsCount = partsCount;
-                    mShiftWorstStatus = worst;
+                    mShiftPartsColor = batteryStatusToColor(worst);
                     mShiftPartsFromAnt = true;
                 } else {
                     mShiftPartsFromAnt = false;
@@ -507,15 +514,7 @@ class SensorBatteryView extends WatchUi.DataField {
             if (di2Pct >= 0 && !mShiftPartsFromAnt) {
                 setShiftPart(0, di2Pct.format("%d") + "%");
                 mShiftPartsCount = 1;
-                if (di2Pct <= 5) {
-                    mShiftWorstStatus = AntPlus.BATT_STATUS_CRITICAL;
-                } else if (di2Pct <= 20) {
-                    mShiftWorstStatus = AntPlus.BATT_STATUS_LOW;
-                } else if (di2Pct <= 50) {
-                    mShiftWorstStatus = AntPlus.BATT_STATUS_OK;
-                } else {
-                    mShiftWorstStatus = AntPlus.BATT_STATUS_GOOD;
-                }
+                mShiftPartsColor = percentToColor(di2Pct);
             }
         }
 
@@ -619,24 +618,47 @@ class SensorBatteryView extends WatchUi.DataField {
     }
 
     function onUpdate(dc as Dc) as Void {
-        var width = dc.getWidth();
-        var height = dc.getHeight();
-
-        dc.setColor(Graphics.COLOR_TRANSPARENT, Graphics.COLOR_WHITE);
-        dc.clear();
-
+        if (mInOnUpdate) { return; }
+        mInOnUpdate = true;
         try {
-            onUpdateInner(dc, width, height);
+            var width = dc.getWidth();
+            var height = dc.getHeight();
+            var obscurityFlags = getObscurityFlags();
+
+            dc.setColor(Graphics.COLOR_TRANSPARENT, Graphics.COLOR_WHITE);
+            dc.clear();
+            buildRows();
+            drawRows(dc, width, height, obscurityFlags);
         } catch (ex) {
-            dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_WHITE);
-            dc.drawText(width / 2, height / 2, Graphics.FONT_SMALL, "Error", Graphics.TEXT_JUSTIFY_CENTER);
+            try {
+                var width = dc.getWidth();
+                var height = dc.getHeight();
+                dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_WHITE);
+                dc.drawText(width / 2, height / 2, Graphics.FONT_SMALL, "Error", Graphics.TEXT_JUSTIFY_CENTER);
+            } catch (exDraw) {}
         }
+        mInOnUpdate = false;
     }
 
-    private function onUpdateInner(dc as Dc, width as Number, height as Number) as Void {
+    private function buildRows() as Void {
 
         // Reuse member row buffers
         mRowCount = 0;
+
+        // Keep scan diagnostics on a dedicated compact page. Mixing up to
+        // eight BLE results with every ANT debug row made the normal layout
+        // too dense on the watch and could leave rows with no drawable height.
+        if (debugMode && SensorBatteryScanDiagnostics.hasScanRun()) {
+            var scanRows = SensorBatteryScanDiagnostics.loadRows();
+            if (scanRows.size() == 0) {
+                addRow(0, "BLE scan: no results captured", Graphics.COLOR_LT_GRAY);
+            } else {
+                for (var scanIndex = 0; scanIndex < scanRows.size(); scanIndex++) {
+                    addRow(scanIndex, "BLE " + scanRows[scanIndex], Graphics.COLOR_DK_BLUE);
+                }
+            }
+            return;
+        }
 
         if (showPmBattery && debugMode) {
             var dbg = buildPmDebugText();
@@ -649,27 +671,30 @@ class SensorBatteryView extends WatchUi.DataField {
             }
             if (mPmBleBatteryPercent >= 0) {
                 var pmText = pmLabel + ": " + mPmBleBatteryPercent.format("%d") + "%";
-                var pmColor = percentToColor(mPmBleBatteryPercent.toFloat());
+                var pmColor = percentToColor(mPmBleBatteryPercent);
                 addRow(pmPosition * 10, pmText, pmColor);
-            } else if (mBleMgr == null || mBleMgr.isPmBleExhausted()) {
+            } else if (mBleMgr == null || mBleMgr.requiresSensorSelection(2) || mBleMgr.isPmBleExhausted()) {
                 var hasDualBattery = (mPmRightBatteryStatus != AntPlus.BATT_STATUS_INVALID);
                 if (hasDualBattery) {
-                    var lPct = formatBatteryPct(mPmLeftBatteryStatus);
-                    var rPct = formatBatteryPct(mPmRightBatteryStatus);
-                    var lColor = batteryColor(mPmLeftBatteryStatus);
-                    var rColor = batteryColor(mPmRightBatteryStatus);
-                    var pmColor = worstColor(lColor, rColor);
+                    var lPct = batteryStatusToString(mPmLeftBatteryStatus);
+                    var rPct = batteryStatusToString(mPmRightBatteryStatus);
+                    var worstStatus = worstBatteryStatus(mPmLeftBatteryStatus, mPmRightBatteryStatus);
+                    var pmColor = batteryStatusToColor(worstStatus);
                     var pmText = pmLabel + ": " + lPct + " | " + rPct;
                     addRow(pmPosition * 10, pmText, pmColor);
                 } else if (mPmLeftBatteryStatus != AntPlus.BATT_STATUS_INVALID) {
-                    var pctStr = formatBatteryPct(mPmLeftBatteryStatus);
+                    var pctStr = batteryStatusToString(mPmLeftBatteryStatus);
                     var pmText = pmLabel + ": " + pctStr;
-                    addRow(pmPosition * 10, pmText, batteryColor(mPmLeftBatteryStatus));
+                    addRow(pmPosition * 10, pmText, batteryStatusToColor(mPmLeftBatteryStatus));
                 } else {
-                    addRow(pmPosition * 10, pmLabel + ": --", Graphics.COLOR_LT_GRAY);
+                    addRow(pmPosition * 10,
+                        mBleMgr != null && !mBleMgr.getSelectionPrompt(2).equals("")
+                            ? categorySelectionPrompt("PM", 2) : pmLabel + ": --", Graphics.COLOR_LT_GRAY);
                 }
             } else {
-                addRow(pmPosition * 10, pmLabel + ": --", Graphics.COLOR_LT_GRAY);
+                addRow(pmPosition * 10,
+                    mBleMgr != null && !mBleMgr.getSelectionPrompt(2).equals("")
+                        ? categorySelectionPrompt("PM", 2) : pmLabel + ": --", Graphics.COLOR_LT_GRAY);
             }
         }
 
@@ -687,7 +712,7 @@ class SensorBatteryView extends WatchUi.DataField {
                     if (!dn.equals("")) { shiftLabel = "Shift(" + dn + ")"; }
                 }
                 var shiftText = shiftLabel + ": ";
-                var shiftColor = batteryStatusToColor(mShiftWorstStatus);
+                var shiftColor = mShiftPartsColor;
                 if (mShiftPartsCount > 0) {
                     for (var i = 0; i < mShiftPartsCount; i++) {
                         if (i > 0) { shiftText = shiftText + "/"; }
@@ -702,7 +727,8 @@ class SensorBatteryView extends WatchUi.DataField {
                     shiftText = shiftText + batteryStatusToString(mShiftingListener.getBatteryStatus());
                     shiftColor = batteryStatusToColor(mShiftingListener.getBatteryStatus());
                 } else {
-                    shiftText = shiftText + "--";
+                    var selectionPrompt = mBleMgr != null ? mBleMgr.getSelectionPrompt(0) : "";
+                    shiftText = selectionPrompt.equals("") ? shiftText + "--" : "Di2: " + selectionPrompt;
                 }
                 addRow(shifterPosition * 10 + 1, shiftText, shiftColor);
             }
@@ -713,7 +739,7 @@ class SensorBatteryView extends WatchUi.DataField {
                 var dbg = buildRearDebugText();
                 addRow(rearPosition * 10 + 3, dbg, Graphics.COLOR_DK_BLUE);
             } else {
-                var variaPct = formatBatteryPct(mVariaBatteryStatus);
+                var variaPct = batteryStatusToString(mVariaBatteryStatus);
                 var variaText = "R. Light: " + variaPct;
                 if (mBikeRadarListener != null && mBikeRadarListener.hasThreat()) {
                     variaText = variaText + "  " + mBikeRadarListener.getStatus();
@@ -733,7 +759,7 @@ class SensorBatteryView extends WatchUi.DataField {
                 var dbg = buildFrontDebugText();
                 addRow(frontPosition * 10 + 4, dbg, Graphics.COLOR_DK_BLUE);
             } else {
-                var frontPct = formatBatteryPct(mFrontLightBatteryStatus);
+                var frontPct = batteryStatusToString(mFrontLightBatteryStatus);
                 var frontText = "F. Light: " + frontPct;
                 if (showFrontLightMode && mLightNetworkListener != null) {
                     var fMode = mLightNetworkListener.getFrontLightMode();
@@ -752,10 +778,11 @@ class SensorBatteryView extends WatchUi.DataField {
                 var n = mBleMgr.getPreferredDisplayName(1);
                 if (!n.equals("")) { hrmLabel = n; }
             }
-            var hrmText = hrmLabel + ": --";
+            var hrmText = mBleMgr != null && !mBleMgr.getSelectionPrompt(1).equals("")
+                ? categorySelectionPrompt("HRM", 1) : hrmLabel + ": --";
             var hrmColor = Graphics.COLOR_LT_GRAY as Graphics.ColorValue;
             if (mHrBatteryPercent >= 0) {
-                var hrmPctVal = mHrBatteryPercent.toFloat();
+                var hrmPctVal = mHrBatteryPercent;
                 hrmText = hrmLabel + ": " + mHrBatteryPercent.format("%d") + "%";
                 hrmColor = percentToColor(hrmPctVal);
             }
@@ -767,7 +794,7 @@ class SensorBatteryView extends WatchUi.DataField {
             if (mDeviceCharging) {
                 devText = devText + "+";
             }
-            addRow(devicePosition * 10 + 6, devText, deviceBatteryColor(mDeviceBattery));
+            addRow(devicePosition * 10 + 6, devText, percentToColor(mDeviceBattery));
         }
 
         if (showCadence) {
@@ -822,43 +849,107 @@ class SensorBatteryView extends WatchUi.DataField {
             mRowTexts[j + 1] = txt;
             mRowColors[j + 1] = col;
         }
+        for (var unused = mRowCount; unused < mRowTexts.size(); unused++) {
+            mRowTexts[unused] = "";
+        }
 
-        // Draw title
+    }
+
+    private function drawRows(dc as Dc, width as Number, height as Number,
+            obscurityFlags as Number) as Void {
+
         var titleFont = (width >= 400) ? Graphics.FONT_MEDIUM : Graphics.FONT_SMALL;
         var titleHeight = dc.getFontHeight(titleFont);
-        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(width / 2, 2, titleFont, titleText, Graphics.TEXT_JUSTIFY_CENTER);
-
-        if (mRowCount > 0) {
-            var availableHeight = height - titleHeight - 4;
-            var rowHeight = availableHeight / mRowCount;
-            var fontIdx = pickFontIndex(rowHeight, width);
-            var font = mFontLadder[fontIdx];
-            var fontHeight = dc.getFontHeight(font);
-            var startY = titleHeight + 4;
-
-            for (var i = 0; i < mRowCount; i++) {
-                var y = startY + (i * rowHeight);
-                var bandHeight = (i == mRowCount - 1) ? (height - y) : rowHeight;
-                var bandColor = mRowColors[i];
-                dc.setColor(bandColor, bandColor);
-                dc.fillRectangle(0, y, width, bandHeight);
-
-                dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-                if (fontIdx == 5) {
-                    var textY = y + (bandHeight - fontHeight) / 2;
-                    dc.drawText(width / 2, textY, font, mRowTexts[i], Graphics.TEXT_JUSTIFY_CENTER);
-                } else {
-                    dc.drawText(
-                        width / 2,
-                        y + bandHeight / 2,
-                        font,
-                        mRowTexts[i],
-                        Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
-                    );
-                }
-            }
+        var rowTop = titleHeight + 6;
+        var availableHeight = height - rowTop;
+        var initialRowHeight = mRowCount > 0 ? availableHeight / mRowCount : availableHeight;
+        var fontIdx = pickFontIndex(initialRowHeight, width);
+        if (fontIdx >= mFontLadder.size()) { fontIdx = mFontLadder.size() - 1; }
+        var font = mFontLadder[fontIdx];
+        var fontHeight = dc.getFontHeight(font);
+        titleFont = font;
+        titleHeight = fontHeight;
+        rowTop = titleHeight + 6;
+        availableHeight = height - rowTop;
+        var rowCapacity = TextOverflow.rowCapacity(availableHeight, fontHeight);
+        while (mRowCount > 0 && rowCapacity < mRowCount && fontIdx > 0) {
+            fontIdx--;
+            font = mFontLadder[fontIdx];
+            fontHeight = dc.getFontHeight(font);
+            titleFont = font;
+            titleHeight = fontHeight;
+            rowTop = titleHeight + 6;
+            availableHeight = height - rowTop;
+            rowCapacity = TextOverflow.rowCapacity(availableHeight, fontHeight);
         }
+        var rowHeight = mRowCount > 0 ? availableHeight / mRowCount : availableHeight;
+        var titleWidth = safeTextWidth(width, height, rowTop / 2, obscurityFlags);
+        if (titleWidth < 1) { titleWidth = 1; }
+        var rowOrder = "";
+        for (var i = 0; i < mRowCount; i++) { rowOrder += mRowSortKeys[i].format("%d") + ","; }
+        var signature = width.format("%d") + ":" + height.format("%d") + ":" +
+            obscurityFlags.format("%d") + ":" + textZoom.format("%d") + ":" + fontIdx.format("%d") + ":" +
+            TITLE_TEXT + ":" + rowOrder;
+        var now = System.getTimer();
+        if (!signature.equals(mLayoutSignature) || now < mScrollStartTick) {
+            mLayoutSignature = signature;
+            mScrollStartTick = now;
+        }
+        var elapsed = now - mScrollStartTick;
+
+        // Keep every row in a fixed vertical slot; only overflowing text moves horizontally.
+        var titleLeft = (width - titleWidth) / 2;
+        var titleOverflow = dc.getTextWidthInPixels(TITLE_TEXT, titleFont) - titleWidth;
+        if (titleOverflow < 0) { titleOverflow = 0; }
+        var titleOffset = TextOverflow.scrollOffset(elapsed, titleOverflow);
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+        dc.setClip(titleLeft, 0, titleWidth, rowTop);
+        try {
+            var titleX = titleOverflow > 0 ? titleLeft - titleOffset : titleLeft + titleWidth / 2;
+            var titleJustify = titleOverflow > 0 ? Graphics.TEXT_JUSTIFY_LEFT : Graphics.TEXT_JUSTIFY_CENTER;
+            titleJustify = titleJustify | Graphics.TEXT_JUSTIFY_VCENTER;
+            dc.drawText(titleX, rowTop / 2, titleFont, TITLE_TEXT, titleJustify);
+        } catch (exTitle) {}
+        dc.clearClip();
+
+        for (var i = 0; i < mRowCount; i++) {
+            var y = TextOverflow.rowTop(i, rowTop, rowHeight);
+            var bandHeight = i == mRowCount - 1 ? height - y : rowHeight;
+            var bandColor = mRowColors[i];
+            dc.setColor(bandColor, bandColor);
+            dc.fillRectangle(0, y, width, bandHeight);
+
+            var rowWidth = safeTextWidth(width, height, y + bandHeight / 2, obscurityFlags);
+            var rowLeft = (width - rowWidth) / 2;
+            var text = mRowTexts[i] as String;
+            var rowTextWidth = dc.getTextWidthInPixels(text, font);
+            var overflow = rowTextWidth - rowWidth;
+            if (overflow < 0) { overflow = 0; }
+            var offset = TextOverflow.scrollOffset(elapsed, overflow);
+            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+            dc.setClip(rowLeft, y, rowWidth, bandHeight);
+            try {
+                var textY = y + bandHeight / 2;
+                var justify = overflow > 0 ? Graphics.TEXT_JUSTIFY_LEFT : Graphics.TEXT_JUSTIFY_CENTER;
+                justify = justify | Graphics.TEXT_JUSTIFY_VCENTER;
+                var textX = overflow > 0 ? rowLeft - offset : width / 2;
+                dc.drawText(textX, textY, font, text, justify);
+            } catch (exRow) {}
+            dc.clearClip();
+        }
+    }
+
+    private function safeTextWidth(width as Number, height as Number, centerY as Number,
+            obscurityFlags as Number) as Number {
+        if (obscurityFlags == 0) { return width - 8; }
+        var halfHeight = height / 2.0f;
+        if (halfHeight <= 0) { return width - 8; }
+        var verticalPosition = (centerY - halfHeight) / halfHeight;
+        if (verticalPosition < -0.92f) { verticalPosition = -0.92f; }
+        if (verticalPosition > 0.92f) { verticalPosition = 0.92f; }
+        var chord = (width * Math.sqrt(1.0f - (verticalPosition * verticalPosition))).toNumber();
+        var safeWidth = chord - 8;
+        return safeWidth > 1 ? safeWidth : 1;
     }
 
     // Throttle full identity rebuild; cheap live ANT ID pushes between full feeds.
@@ -1114,10 +1205,6 @@ class SensorBatteryView extends WatchUi.DataField {
                             antId = antSn as Number;
                             mBleMgr.addCandidateId(slot, antId);
                         }
-                        var bleAddr = data[:bleAddress];
-                        if (bleAddr instanceof ByteArray) {
-                            mBleMgr.addBleAddress(slot, bleAddr as ByteArray);
-                        }
                     }
                     if (si.name != null && !si.name.equals("")) {
                         // Name for display only — BLE match uses antId, never this string
@@ -1130,9 +1217,7 @@ class SensorBatteryView extends WatchUi.DataField {
     }
 
     // Shifting has no SENSOR_* type — scan all registered sensors for Di2-like entries.
-    // Prefer data[:bleAddress] / :bleScanResult when present (see SensorInfo docs).
-    // Cache IDs/names after first walk; re-walk while identity still needs refresh
-    // so tryPairRegisteredScan / MAC can still run.
+    // Cache IDs/names after first walk and refresh while identity is incomplete.
     hidden function feedDi2RegisteredSensors() as Void {
         if (mBleMgr == null) { return; }
 
@@ -1157,10 +1242,6 @@ class SensorBatteryView extends WatchUi.DataField {
                             if (antSn instanceof Number && (antSn as Number) > 0) {
                                 antId = antSn as Number;
                                 mBleMgr.addCandidateId(0, antId);
-                            }
-                            var bleAddr = data[:bleAddress];
-                            if (bleAddr instanceof ByteArray) {
-                                mBleMgr.addBleAddress(0, bleAddr as ByteArray);
                             }
                         }
                         if (!nm.equals("")) {
@@ -1202,16 +1283,34 @@ class SensorBatteryView extends WatchUi.DataField {
         return false;
     }
 
-    // A: Garmin names | P: pairing name
+    hidden function categorySelectionPrompt(category as String, slot as Number) as String {
+        if (mBleMgr == null) { return category + ": Select BLE sensor"; }
+        var prompt = mBleMgr.getSelectionPrompt(slot);
+        if (prompt.equals("")) { return ""; }
+        return category + ": " + prompt;
+    }
+
+    // A: ANT names plus saved BLE selection | P: attempted BLE name | SN: observed BLE serial
     hidden function formatBleDebugSuffix(slot as Number, bleName as String) as String {
         if (mBleMgr == null) { return ""; }
         var s = "";
         var gNames = mBleMgr.getGarminNamesDebug(slot);
+        if (mBleMgr.hasSelectedSensor(slot)) {
+            var selectedName = mBleMgr.getSelectedSensorName(slot);
+            if (!selectedName.equals("")) {
+                gNames = gNames.equals("") ? selectedName : gNames + "|" + selectedName;
+            }
+        }
         if (!gNames.equals("")) {
             s = s + " A:" + gNames;
         }
         if (!bleName.equals("")) {
             s = s + " P:" + bleName;
+        }
+        var bleSerial = mBleMgr.getObservedBleSerial(slot);
+        var selectedNameForSerial = mBleMgr.getSelectedSensorName(slot);
+        if (!bleSerial.equals("") && !selectedNameForSerial.equals("SN:" + bleSerial)) {
+            s = s + " SN:" + bleSerial;
         }
         return s;
     }
@@ -1304,15 +1403,21 @@ class SensorBatteryView extends WatchUi.DataField {
             }
             rows.add(bleText);
             var di2Pct = mBleMgr.getDi2BatteryPercent();
-            var di2Row = "Di2:" + mBleMgr.getDevStateString(0) + (di2Pct >= 0 ? " " + di2Pct + "%" : " --");
+            var di2Prompt = mBleMgr.getSelectionPrompt(0);
+            var di2Row = "Di2:" + mBleMgr.getDevStateString(0) +
+                (di2Pct >= 0 ? " " + di2Pct + "%" : (di2Prompt.equals("") ? " --" : " " + di2Prompt));
             di2Row = di2Row + formatBleDebugSuffix(0, mBleMgr.getDi2PairDebugLabel());
             rows.add(di2Row);
             var pmPct = mBleMgr.getPmBatteryPercent();
-            var pmRow = "PM:" + mBleMgr.getDevStateString(2) + (pmPct >= 0 ? " " + pmPct + "%" : " --");
+            var pmPrompt = mBleMgr.getSelectionPrompt(2);
+            var pmRow = "PM:" + mBleMgr.getDevStateString(2) +
+                (pmPct >= 0 ? " " + pmPct + "%" : (pmPrompt.equals("") ? " --" : " " + pmPrompt));
             pmRow = pmRow + formatBleDebugSuffix(2, mBleMgr.getPmDeviceName());
             rows.add(pmRow);
             var hrmPct = mBleMgr.getHrmBatteryPercent();
-            var hrmRow = "HRM:" + mBleMgr.getHrmStateString() + (hrmPct >= 0 ? " " + hrmPct + "%" : " --");
+            var hrmPrompt = mBleMgr.getSelectionPrompt(1);
+            var hrmRow = "HRM:" + mBleMgr.getHrmStateString() +
+                (hrmPct >= 0 ? " " + hrmPct + "%" : (hrmPrompt.equals("") ? " --" : " " + hrmPrompt));
             hrmRow = hrmRow + formatBleDebugSuffix(1, mBleMgr.getHrmDeviceName());
             rows.add(hrmRow);
         }
@@ -1510,72 +1615,29 @@ class SensorBatteryView extends WatchUi.DataField {
     }
 
     hidden function batteryStatusToString(status as AntPlus.BatteryStatusValue) as String {
-        switch (status) {
-            case AntPlus.BATT_STATUS_NEW: return "100%";
-            case AntPlus.BATT_STATUS_GOOD: return "75%";
-            case AntPlus.BATT_STATUS_OK: return "50%";
-            case AntPlus.BATT_STATUS_LOW: return "25%";
-            case AntPlus.BATT_STATUS_CRITICAL: return "10%";
-            case AntPlus.BATT_STATUS_INVALID: return "--";
-            default: return "--";
-        }
+        var pct = batteryStatusToPercent(status);
+        return pct < 0 ? "--" : pct.format("%d") + "%";
     }
 
     hidden function batteryStatusToColor(status as AntPlus.BatteryStatusValue) as Graphics.ColorValue {
-        switch (status) {
-            case AntPlus.BATT_STATUS_NEW: return Graphics.COLOR_DK_GREEN;
-            case AntPlus.BATT_STATUS_GOOD: return Graphics.COLOR_DK_GREEN;
-            case AntPlus.BATT_STATUS_OK: return Graphics.COLOR_YELLOW;
-            case AntPlus.BATT_STATUS_LOW: return Graphics.COLOR_ORANGE;
-            case AntPlus.BATT_STATUS_CRITICAL: return Graphics.COLOR_RED;
-            case AntPlus.BATT_STATUS_INVALID: return Graphics.COLOR_LT_GRAY;
-            default: return Graphics.COLOR_LT_GRAY;
-        }
+        return percentToColor(batteryStatusToPercent(status));
     }
 
-    hidden function percentToColor(pct as Float) as Graphics.ColorValue {
-        if (pct >= 75) { return Graphics.COLOR_DK_GREEN; }
-        if (pct >= 50) { return Graphics.COLOR_YELLOW; }
+    hidden function percentToColor(pct as Number or Float) as Graphics.ColorValue {
+        if (pct < 0) { return Graphics.COLOR_LT_GRAY; }
+        if (pct >= 50) { return Graphics.COLOR_DK_GREEN; }
         if (pct >= 25) { return Graphics.COLOR_ORANGE; }
         return Graphics.COLOR_RED;
     }
 
-    hidden function batteryColor(status as AntPlus.BatteryStatusValue) as Graphics.ColorValue {
-        return batteryStatusToColor(status);
-    }
-
-    hidden function colorSeverity(color as Graphics.ColorValue) as Number {
-        if (color == Graphics.COLOR_RED) { return 4; }
-        if (color == Graphics.COLOR_ORANGE) { return 3; }
-        if (color == Graphics.COLOR_YELLOW) { return 2; }
-        if (color == Graphics.COLOR_DK_GREEN) { return 1; }
-        return 0;
-    }
-
-    hidden function worstColor(a as Graphics.ColorValue, b as Graphics.ColorValue) as Graphics.ColorValue {
-        return colorSeverity(a) >= colorSeverity(b) ? a : b;
-    }
-
-    hidden function formatBatteryPct(status as AntPlus.BatteryStatusValue) as String {
-        var pct = batteryStatusToPercent(status);
-        if (pct >= 0.0f) {
-            return pct.format("%d") + "%";
-        }
-        return "--";
-    }
-
-    hidden function deviceBatteryColor(pct as Float) as Graphics.ColorValue {
-        return percentToColor(pct);
-    }
-
-    hidden function batteryStatusToPercent(status as AntPlus.BatteryStatusValue) as Float {
+    hidden function batteryStatusToPercent(status as AntPlus.BatteryStatusValue) as Number {
         switch (status) {
-            case AntPlus.BATT_STATUS_NEW: return 100.0f;
-            case AntPlus.BATT_STATUS_GOOD: return 75.0f;
-            case AntPlus.BATT_STATUS_OK: return 50.0f;
-            case AntPlus.BATT_STATUS_LOW: return 25.0f;
-            case AntPlus.BATT_STATUS_CRITICAL: return 10.0f;
-            default: return -1.0f;
+            case AntPlus.BATT_STATUS_NEW: return 100;
+            case AntPlus.BATT_STATUS_GOOD: return 75;
+            case AntPlus.BATT_STATUS_OK: return 50;
+            case AntPlus.BATT_STATUS_LOW: return 25;
+            case AntPlus.BATT_STATUS_CRITICAL: return 10;
+            default: return -1;
         }
     }
 
@@ -1586,19 +1648,12 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
     private const COMMON_BATTERY_PAGE = 0x52;
     private const MAX_BATTERIES = 4;
 
-    private var mFrontGear as Number or Null;
-    private var mRearGear as Number or Null;
     private var mBatteryStatus as AntPlus.BatteryStatusValue;
-    private var mBatteryVoltage as Float or Null;
     private var mIsConnected as Boolean;
     private var mDeviceState as Number;
     private var mDeviceNumber as Number;
     private var mSerialNumber as Number;
-    private var mShiftCallCount as Number;
-    private var mBattCallCount as Number;
-    private var mStateCallCount as Number;
     private var mRawMsgCount as Number;
-    private var mBatteryFromRaw as Boolean;
 
     private var mRawBattVoltages as Array<Float>;
     private var mRawBattStatuses as Array<Number>;
@@ -1607,19 +1662,12 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
 
     function initialize() {
         ShiftingListener.initialize();
-        mFrontGear = null;
-        mRearGear = null;
         mBatteryStatus = AntPlus.BATT_STATUS_INVALID;
-        mBatteryVoltage = null;
         mIsConnected = false;
         mDeviceState = -1;
         mDeviceNumber = 0;
         mSerialNumber = 0;
-        mShiftCallCount = 0;
-        mBattCallCount = 0;
-        mStateCallCount = 0;
         mRawMsgCount = 0;
-        mBatteryFromRaw = false;
 
         mRawBattVoltages = new Array<Float>[MAX_BATTERIES];
         mRawBattStatuses = new Array<Number>[MAX_BATTERIES];
@@ -1633,26 +1681,14 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
 
     function onShiftingUpdate(data as AntPlus.ShiftingStatus) as Void {
         mIsConnected = true;
-        mShiftCallCount++;
         if (data != null) {
-            if (data.frontDerailleur != null && data.frontDerailleur has :currentGear) {
-                mFrontGear = data.frontDerailleur.currentGear;
-            }
-            if (data.rearDerailleur != null && data.rearDerailleur has :currentGear) {
-                mRearGear = data.rearDerailleur.currentGear;
-            }
             WatchUi.requestUpdate();
         }
     }
 
     function onBatteryStatusUpdate(data as AntPlus.BatteryStatus) as Void {
-        mBattCallCount++;
         if (data != null && data.batteryStatus != null) {
             mBatteryStatus = data.batteryStatus;
-            mBatteryFromRaw = false;
-            if (data.batteryVoltage != null) {
-                mBatteryVoltage = data.batteryVoltage as Float;
-            }
             WatchUi.requestUpdate();
         }
     }
@@ -1680,10 +1716,6 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
                 var v = coarseVolt.toFloat() + (fracVolt.toFloat() / 256.0f);
                 var statusBits = ((payload[7] >> 4) & 0x07);
 
-                if (v > 0.5f) {
-                    mBatteryVoltage = v;
-                    mBatteryFromRaw = true;
-                }
                 switch (statusBits) {
                     case 1: mBatteryStatus = AntPlus.BATT_STATUS_NEW; break;
                     case 2: mBatteryStatus = AntPlus.BATT_STATUS_GOOD; break;
@@ -1703,7 +1735,6 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
     }
 
     function onDeviceStateUpdate(data as AntPlus.DeviceState) as Void {
-        mStateCallCount++;
         if (data != null && data.state != null) {
             mDeviceState = data.state as Number;
             // DeviceState.deviceNumber is a field — do not use `has` (dict-only)
@@ -1713,9 +1744,6 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
             if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED) {
                 mIsConnected = false;
                 mBatteryStatus = AntPlus.BATT_STATUS_INVALID;
-                mBatteryVoltage = null;
-                mFrontGear = null;
-                mRearGear = null;
             } else if (data.state == AntPlus.DEVICE_STATE_SEARCHING || data.state == AntPlus.DEVICE_STATE_TRACKING) {
                 mIsConnected = (data.state == AntPlus.DEVICE_STATE_TRACKING);
             }
@@ -1739,34 +1767,16 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
         return mSerialNumber;
     }
 
-    public function getCallCounts() as String {
-        return "s" + mShiftCallCount + "/b" + mBattCallCount + "/d" + mStateCallCount;
-    }
-
     public function getBatteryStatus() as AntPlus.BatteryStatusValue {
         return mBatteryStatus;
     }
 
-    public function getBatteryVoltage() as Float or Null {
-        return mBatteryVoltage;
-    }
-
     public function getRawMsgCount() as Number { return mRawMsgCount; }
-    public function isBatteryFromRaw() as Boolean { return mBatteryFromRaw; }
     public function getRawBatteryCount() as Number { return mRawBattCount; }
     public function getRawBatteryTotal() as Number { return mRawBattTotal; }
     public function getRawBatteryVoltage(idx as Number) as Float { return (idx < MAX_BATTERIES) ? mRawBattVoltages[idx] : -1.0f; }
     public function getRawBatteryStatus(idx as Number) as Number { return (idx < MAX_BATTERIES) ? mRawBattStatuses[idx] : -1; }
 
-    public function getGearText() as String {
-        if (mFrontGear != null && mRearGear != null) {
-            return mFrontGear.format("%d") + "x" + mRearGear.format("%d");
-        }
-        if (mRearGear != null) {
-            return mRearGear.format("%d");
-        }
-        return "--";
-    }
 }
 
 class MyBikeRadarListener extends AntPlus.BikeRadarListener {
