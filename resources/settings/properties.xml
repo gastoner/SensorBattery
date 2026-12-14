@@ -10,7 +10,6 @@
     <property id="showSpeed" type="boolean">true</property>
     <property id="showDeviceBattery" type="boolean">true</property>
     <property id="textZoom" type="number">0</property>
-    <property id="rescanSensors" type="boolean">false</property>
     <property id="debugMode" type="boolean">false</property>
     <property id="pmPosition" type="number">1</property>
     <property id="shifterPosition" type="number">2</property>

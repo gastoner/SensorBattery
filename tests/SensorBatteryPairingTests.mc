@@ -1,203 +1,119 @@
-import Toybox.Sensor;
-import Toybox.Test;
 import Toybox.Lang;
-import Toybox.BluetoothLowEnergy;
+import Toybox.Test;
 
-// Native pairing recreates SensorInfo. Only documented fields are required;
-// app-defined keys in SensorInfo.data must not be needed to save the selection.
+// The native sensor-picker API was removed in favor of the on-watch selector.
+// Keep regression coverage on the current BLE category labels and records.
 (:test)
-function pairingHandlesNativeSelectionAndScanCompletion(logger as Test.Logger) as Boolean {
-    var sensor = new Sensor.SensorInfo();
-    sensor.technology = Sensor.SENSOR_TECHNOLOGY_BLE;
-    sensor.type = Sensor.SENSOR_HEARTRATE;
-    sensor.data = {};
-    Test.assertEqual(SensorBatteryPairingInfo.slotForSensor(sensor), 1);
+function settingsKeepStableBleCategories(logger as Test.Logger) as Boolean {
+    Test.assertEqual(BleSensorSelection.category(0), "Di2");
+    Test.assertEqual(BleSensorSelection.category(1), "HRM");
+    Test.assertEqual(BleSensorSelection.category(2), "PM");
+    Test.assertEqual(BleSensorSelection.category(3), "Di2");
 
-    sensor.technology = Sensor.SENSOR_TECHNOLOGY_BLE;
-    sensor.type = Sensor.SENSOR_BIKEPOWER;
-    sensor.data = null;
-    Test.assertEqual(SensorBatteryPairingInfo.slotForSensor(sensor), 2);
-
-    if (Sensor has :SENSOR_GENERIC) {
-        sensor.technology = Sensor.SENSOR_TECHNOLOGY_BLE;
-        sensor.type = Sensor.SENSOR_GENERIC;
-        sensor.manufacturerId = 1098;
-        sensor.data = {};
-        Test.assertEqual(SensorBatteryPairingInfo.slotForSensor(sensor), 0);
-        sensor.manufacturerId = 0;
-        Test.assertEqual(SensorBatteryPairingInfo.slotForSensor(sensor), -1);
-    }
-
-    sensor.technology = Sensor.SENSOR_TECHNOLOGY_BLE;
-    sensor.type = Sensor.SENSOR_BIKECADENCE;
-    sensor.data = {};
-    Test.assertEqual(SensorBatteryPairingInfo.slotForSensor(sensor), -1);
-    sensor.type = Sensor.SENSOR_HEARTRATE;
-    sensor.technology = Sensor.SENSOR_TECHNOLOGY_ANT;
-    Test.assertEqual(SensorBatteryPairingInfo.slotForSensor(sensor), -1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("HRM-Pro Plus"), 1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("Garmin HRM 600"), 1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("ASSIOMA PRO MX"), 2);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("Favero sensor"), 2);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("unknown"), -1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName(null), -1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName(""), -1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("My Heart Rate Strap"), 1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("Polar H10 HR Strap"), 1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("heartrate"), 1);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("My aSsIoMa"), 2);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("Shimano Di2"), 0);
-    Test.assertEqual(SensorBatteryPairingInfo.slotForAdvertisedName("unnameddi2"), 0);
-    // Keep the scan open long enough to collect all supported categories.
-    Test.assert(!SensorBatteryPairingInfo.scanComplete(2, 0));
-    Test.assert(!SensorBatteryPairingInfo.scanComplete(0, 9000));
-    Test.assert(SensorBatteryPairingInfo.scanComplete(0, 10000));
-    return true;
-}
-
-// Replace native scan control and notifications only. These fixtures exercise
-// scan batching and SensorInfo construction, not native ScanResult persistence.
-(:test)
-class PairingScanProbe extends SensorBatteryPairingDelegate {
-    function initialize() { SensorBatteryPairingDelegate.initialize(); }
-    var now = 100;
-    var completions = 0;
-    var stops = 0;
-    var reports = [];
-    var errors = 0;
-    var failNextReport = false;
-    protected function scanTime() as Number { return now; }
-    protected function startBleScan() as Void {}
-    protected function stopBleScan() as Void { stops++; }
-    protected function notifyScanFinished() as Void { completions++; }
-    protected function reportError(message as String) as Void { errors++; }
-    protected function notifySensorFound(sensor as Sensor.SensorInfo) as Void {
-        if (failNextReport) {
-            failNextReport = false;
-            throw new PairingFixtureFailure();
-        }
-        reports.add(sensor);
-    }
-    (:typecheck(false))
-    function scan(results as Array) as Void {
-        onPairingScanResults(new PairingScanIterator(results));
-    }
-}
-
-(:test)
-class PairingFixtureFailure extends Lang.Exception {
-    function initialize() {
-        Exception.initialize();
-        mMessage = "Injected picker failure";
-    }
-}
-
-(:test)
-class PairingScanIterator {
-    var values as Array;
-    var index = 0;
-    function initialize(results as Array) { values = results; }
-    function next() {
-        if (index >= values.size()) { return null; }
-        var value = values[index];
-        index++;
-        return value;
-    }
-}
-
-(:test)
-class PairingAdvertisement {
-    var identity;
-    var label;
-    var shimano;
-    var nameFails = false;
-    function initialize(id as Number, name as String?, di2 as Boolean) {
-        identity = id;
-        label = name;
-        shimano = di2;
-    }
-    function getDeviceName() as String? {
-        if (nameFails) { throw new PairingFixtureFailure(); }
-        return label;
-    }
-    function getServiceUuids() { return new PairingScanIterator([]); }
-    function getManufacturerSpecificData(id as Number) {
-        return shimano && id == 1098 ? [0]b : null;
-    }
-    function isSameDevice(other) as Boolean { return identity == other.identity; }
-}
-
-(:test)
-function pairingScansAllCategoriesAndDeduplicatesIdentities(logger as Test.Logger) as Boolean {
-    if (!(Sensor has :SensorDelegate)) { return true; }
-    var picker = new PairingScanProbe();
-    Test.assert(picker.onScan());
-    var unnamedDi2 = new PairingAdvertisement(1, null, true);
-    var hrm = new PairingAdvertisement(2, "HRM-Pro Plus", false);
-    picker.scan([new PairingAdvertisement(99, "Unrelated device", false), unnamedDi2, hrm,
-        new PairingAdvertisement(3, "ASSIOMA", false), hrm,
-        new PairingAdvertisement(4, "HRM-Pro Plus", false)]);
-    Test.assertEqual(picker.reports.size(), 4);
-    Test.assertEqual(picker.reports[0].name, "Di2 BLE name unavailable");
-    Test.assertEqual(picker.reports[1].name, "HRM-Pro Plus");
-    Test.assertEqual(picker.reports[2].name, "ASSIOMA");
-    Test.assertEqual(picker.reports[1].type, Sensor.SENSOR_HEARTRATE);
-    Test.assertEqual(picker.reports[2].type, Sensor.SENSOR_BIKEPOWER);
-    Test.assert(picker.reports[2].partNumber != 0);
-    Test.assertEqual(picker.completions, 0);
-    picker.finishScan();
+    var di2 = { "name" => "", "bleSerial" => "RD-12345" } as Lang.Dictionary;
+    var namedDi2 = { "name" => "Shimano BLE", "bleSerial" => "RD-12345" } as Lang.Dictionary;
+    Test.assertEqual(BleSensorSelection.recordLabel(0, di2), "DI2:RD-12345");
+    Test.assertEqual(BleSensorSelection.recordLabel(0, namedDi2), "Shimano BLE");
+    Test.assertEqual(BleSensorSelection.recordLabel(0, null), "No BLE sensor selected");
     return true;
 }
 
 (:test)
-function pairingRetriesFailedNotificationAndToleratesMissingName(logger as Test.Logger) as Boolean {
-    if (!(Sensor has :SensorDelegate)) { return true; }
-    var picker = new PairingScanProbe();
-    Test.assert(picker.onScan());
-    picker.failNextReport = true;
-    var hrm = new PairingAdvertisement(10, "HRM", false);
-    var brokenName = new PairingAdvertisement(11, null, true);
-    brokenName.nameFails = true;
-    picker.scan([hrm, new PairingAdvertisement(12, "Favero", false), brokenName, hrm]);
-    Test.assertEqual(picker.reports.size(), 3);
-    Test.assertEqual(picker.reports[0].type, Sensor.SENSOR_BIKEPOWER);
-    Test.assertEqual(picker.reports[1].name, "Di2 BLE name unavailable");
-    Test.assertEqual(picker.reports[2].type, Sensor.SENSOR_HEARTRATE);
-    picker.finishScan();
+function inlineSensorPagesStayWithinMenuItemLimit(logger as Test.Logger) as Boolean {
+    Test.assertEqual(BleSettingsMenuModel.blePageCount(0), 1);
+    Test.assertEqual(BleSettingsMenuModel.blePageCount(2), 1);
+    Test.assertEqual(BleSettingsMenuModel.blePageCount(3), 2);
+    Test.assertEqual(BleSettingsMenuModel.blePageCount(32), 16);
+    Test.assertEqual(BleSettingsMenuModel.bleRowsOnPage(32, 0), 2);
+    Test.assertEqual(BleSettingsMenuModel.bleRowsOnPage(32, 15), 2);
+    Test.assertEqual(BleSettingsMenuModel.antPageCount(9), 3);
+    Test.assertEqual(BleSettingsMenuModel.antRowsOnPage(9, 2), 1);
+    Test.assert(BleSettingsMenuModel.antRowsOnPage(9, 1) + 1 + 1 + 1 <= 7);
+    Test.assert(BleSettingsMenuModel.bleRowsOnPage(32, 0) + 5 <= 7);
+    Test.assert(BleSettingsMenuModel.bleRowsOnPage(32, 15) + 5 <= 7);
+    Test.assertEqual(BleSettingsMenuModel.slotForMainMenuIndex(0), 1);
+    Test.assertEqual(BleSettingsMenuModel.slotForMainMenuIndex(1), 2);
+    Test.assertEqual(BleSettingsMenuModel.slotForMainMenuIndex(2), 0);
     return true;
 }
 
 (:test)
-function pairingDeadlineStopsLateResultsAndCompletesOnce(logger as Test.Logger) as Boolean {
-    if (!(Sensor has :SensorDelegate)) { return true; }
-    var picker = new PairingScanProbe();
-    Test.assert(picker.onScan());
-    picker.now = 10099;
-    picker.scan([new PairingAdvertisement(20, "HRM", false)]);
-    Test.assertEqual(picker.completions, 0);
-    picker.now = 10100;
-    picker.scan([new PairingAdvertisement(21, "ASSIOMA", false)]);
-    Test.assertEqual(picker.reports.size(), 1);
-    Test.assertEqual(picker.completions, 1);
-    picker.finishScan();
-    picker.scan([new PairingAdvertisement(22, "Favero", false)]);
-    Test.assertEqual(picker.completions, 1);
-    Test.assertEqual(picker.stops, 1);
-    Test.assertEqual(picker.reports.size(), 1);
+function inlineSensorRowsKeepTrailingIdentityVisible(logger as Test.Logger) as Boolean {
+    Test.assertEqual(BleSettingsMenuModel.identityTail("AssiomaPRO21507L"), "21507L");
+    Test.assertEqual(BleSettingsMenuModel.identityTail("H10"), "H10");
+    Test.assertEqual(BleSettingsMenuModel.identityTail(""), "");
     return true;
 }
 
 (:test)
-function pairingRejectsNonNativeSelectionWithVisibleError(logger as Test.Logger) as Boolean {
-    if (!(Sensor has :SensorDelegate)) { return true; }
-    var picker = new PairingScanProbe();
-    var sensor = new Sensor.SensorInfo();
-    sensor.technology = Sensor.SENSOR_TECHNOLOGY_BLE;
-    sensor.type = Sensor.SENSOR_HEARTRATE;
-    sensor.data = null;
-    Test.assert(!picker.onPair(sensor));
-    sensor.data = { :bleScanResult => new PairingAdvertisement(30, "HRM", false) };
-    Test.assert(!picker.onPair(sensor));
-    Test.assertEqual(picker.errors, 2);
+function selectorReadbackChecksTextContents(logger as Test.Logger) as Boolean {
+    var serial = 21507;
+    var record = { "version" => 2, "name" => "AssiomaPRO" + serial.format("%d") + "L", "security" => 5 };
+    Test.assert(BleSensorSelection.savedMetadataMatches(record, "AssiomaPRO21507L", 5));
+    Test.assert(!BleSensorSelection.savedMetadataMatches(record, "AssiomaPRO21508R", 5));
+    Test.assert(!BleSensorSelection.savedMetadataMatches(record, "AssiomaPRO21507L", 2));
     return true;
 }
+
+(:test)
+function selectorHiddenMenusReleaseTheirRows(logger as Test.Logger) as Boolean {
+    var main = new BleSensorSettingsMenu();
+    main.onShow();
+    Test.assert(main.getItem(5) != null);
+    main.onHide();
+    Test.assert(main.getItem(0) == null);
+    var category = new BleSensorCategoryMenu(2);
+    category.onShow();
+    Test.assert(category.getItem(4) != null);
+    category.onHide();
+    Test.assert(category.getItem(0) == null);
+    category.onShow();
+    Test.assert(category.getItem(4) != null);
+    Test.assert(category.getItem(5) == null);
+    category.onHide();
+    main.onShow();
+    Test.assert(main.getItem(5) != null);
+    Test.assert(main.getItem(6) == null);
+    main.onHide();
+    return true;
+}
+
+// Two scan views must never own the radio at once; this guards repeat rescans.
+(:test)
+function bleScannerOwnershipHasOneOwner(logger as Test.Logger) as Boolean {
+    var held = BleSensorSelection.mActiveScanner;
+    if (held != null) { BleSensorSelection.endScanner(held as Lang.Object); }
+    var first = new BleScanFixture(0, "Di2", -40);
+    var second = new BleScanFixture(1, "HRM", -40);
+    Test.assert(BleSensorSelection.beginScanner(first));
+    Test.assert(!BleSensorSelection.beginScanner(second));
+    Test.assert(BleSensorSelection.ownsScanner(first));
+    // A scanner that does not own the radio cannot release it.
+    BleSensorSelection.endScanner(second);
+    Test.assert(BleSensorSelection.ownsScanner(first));
+    BleSensorSelection.endScanner(first);
+    Test.assert(!BleSensorSelection.ownsScanner(first));
+    Test.assert(BleSensorSelection.beginScanner(second));
+    Test.assert(BleSensorSelection.beginScanner(second)); // Idempotent for the owner.
+    BleSensorSelection.endScanner(second);
+    return true;
+}
+
+// The scanner is created without starting it, so the refusal path runs before
+// any native delegate or radio call.
+(:test)
+function bleSettingsScannerRefusesSecondScan(logger as Test.Logger) as Boolean {
+    var holder = new BleScanFixture(2, "PM", -40);
+    Test.assert(BleSensorSelection.beginScanner(holder));
+    var scanner = new BleSensorSettingsScanner();
+    scanner.start();
+    Test.assert(!scanner.active);
+    Test.assertEqual(scanner.error, "Another scan is running");
+    Test.assert(BleSensorSelection.ownsScanner(holder));
+    // A scanner that never started must not stop the scan that owns the radio.
+    scanner.stop();
+    Test.assert(BleSensorSelection.ownsScanner(holder));
+    BleSensorSelection.endScanner(holder);
+    return true;
+}
+
