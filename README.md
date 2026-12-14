@@ -2,21 +2,35 @@
 
 [Garmin Connect IQ data field](https://apps.garmin.com/apps/3080c63d-6b93-460b-bfcd-3522a5a2cd20) showing battery levels for connected ANT+ and BLE sensors.
 
+## Set up Sensor Battery
+
+Install the field from the store linked above and sync your Garmin device. Open the data screen settings for your activity profile. Add a screen or edit an existing one, then select **Sensors Battery** from the Connect IQ data fields. A single-field layout gives the battery list the full screen.
+
+![Scan for BLE sensors, select HRM-Dual or an unnamed strap, and return to the activity. The optional ANT+ link changes the displayed row from HRM-Dual at 84% to Custom HRM name at 84%.](docs/images/sensor-battery-guide.png)
+
+**Why “Unnamed HRM #2”?** The strap may omit its name from its Bluetooth broadcast, or Garmin’s API may return the scan result without a name. When the app also has no serial number, it adds a number such as **#2** to distinguish the scan entry.
+
+**Cadence: --** means a battery reading is unavailable. For a fresh reading, select **Refresh battery** in the sensor’s category and return to the activity.
+
 ## Supported sensors
 
-Power meter, Di2/shifting, Varia rear light, front light, heart rate, cadence, speed, and device battery.
+Power meter, shifting, Varia rear light, front light, heart rate, cadence, speed, and device battery. Compatible ANT shifting remains independent of BLE Di2 selection.
 
 ## Select a BLE sensor
 
-Keep your existing Garmin ANT+ sensor connections. ANT+ battery readings do not require a BLE selection. The BLE picker is a separate setup for battery reads over Bluetooth; pairing the same physical sensor over ANT+ does not select its BLE identity. In this app, HRM battery percentage is read over BLE; power meters and shifting can also report battery information over ANT+.
+Keep your existing Garmin ANT+ sensor connections. The BLE selector chooses which sensor supplies the battery reading. For a heart-rate monitor (HRM) or power meter (PM), **Link ANT+ sensor** optionally uses the name of the corresponding Garmin-paired sensor in the activity field. Di2 uses its BLE identity. You can read the battery without linking an ANT+ sensor.
 
-On Garmin devices that support Connect IQ sensor pairing (API 5.1 or later), wake the sensor and open **Sensors & Accessories → Add New → Search All**. Choose the result showing the full BLE name followed by `SB`. A previously selected Di2 may show its observed serial first. The app entry itself is not a physical sensor: setup is complete when you have selected a result naming your sensor. Return to an activity containing the Sensor Battery data field to take the battery sample. If a Di2 does not advertise a name, its serial can be read only after the activity connects to it; later picker scans can use that serial for the same saved sensor.
+Open **Sensor Battery’s on-device data-field settings** from the activity’s Connect IQ settings. Wake your sensors and select **Scan all sensors**. Wait about ten seconds, then select **OK**. Open a category and select a result to save it. Discovered sensors remain available while the app is open. HRM, PM and Di2 scan together, and each BLE identity—including left and right pedals with similar names—remains a separate result. Open **Selected BLE sensor** to inspect its full saved name.
 
-Only supported BLE advertisements appear in this picker. An ANT+ connection alone does not make a sensor appear here; it must also advertise its supported BLE service. If the picker remains on “Connecting to Sensor Battery” without any named results, no BLE selection has been completed. Do not remove your working ANT+ connections to try to fix that screen.
+The scan action is global; category menus do not scan. Previously discovered results remain available across categories and rescans until the app session ends. The touch screen and physical buttons use the same actions. In the Connect IQ simulator, use **Settings → Trigger App Settings**. Ordinary simulated heart-rate or power values are not BLE advertisements.
 
-On supported devices, Sensor Battery connects only to the selected sensor. It waits up to about 45 seconds for that sensor during a refresh, then keeps the last successful reading and tries the selection again at the next normal refresh. It does not search for a substitute sensor. On older devices without native sensor selection, including Edge 530, the existing automatic discovery behavior remains in use.
+The app no longer participates in **Sensors & Accessories → Add**. Old `SB:` entries can remain in Garmin’s sensor list, but selection is now managed in Sensor Battery’s settings. Saved choices survive this upgrade. You do not need to remove your normal ANT+ connections.
 
-Bonding is attempted once for a newly selected sensor when supported. Sensors that do not bond can still be read over an open connection when Garmin and the sensor allow it. To remove one preference, open **Sensors & Accessories**, choose the Sensor Battery entry, and select **Forget/Remove**. The **Rescan and Forget BLE Sensors** setting clears all Sensor Battery selections and asks Garmin to unpair bonded BLE devices available to the app before rescanning. Garmin documents removal from its paired-device store, but does not guarantee that this also erases system security keys.
+Sensor Battery shows readings for the current connection session. It clears a value when its activity sensor disconnects, its category is disabled, its selection changes, or a refresh fails; saved sensor identities and ANT links remain stored. PM shows only its selected BLE battery. HRM uses its selected BLE battery. Shimano Di2 uses a matching current ANT battery while BLE is unavailable, then its selected BLE battery after a successful read. SRAM/Campagnolo shifting and other ANT sensors use their current ANT battery reports. The short BLE connection intentionally ends after sampling and does not by itself clear a value.
+
+Bonding is separate from selection. The app attempts enrollment for a newly selected sensor only when supported; an approved open connection can provide battery readings when Garmin and the sensor allow it. Garmin controls security warnings. Battery connections and bond requests happen in the activity, not while choosing a sensor.
+
+To forget a preference, open its category in the selector, review the full name, and select **Forget sensor**. **Scan all sensors** retains selections. **Forget all selections** clears app preferences; deletion of Garmin-managed security keys is not promised.
 
 ## Build & run
 

@@ -1,0 +1,125 @@
+--- a/manifest.xml
++++ b/manifest.xml
+@@ -6,5 +6,5 @@
+         to update the application attributes.
+     -->
+-    <iq:application id="d501f5c0-10e0-4870-a4ae-ee095de5c680" type="datafield" name="@Strings.AppName" entry="SensorBatteryApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0">
++    <iq:application id="e8fc8821-19b4-4bd9-bafc-825531b660e3" type="datafield" name="@Strings.AppName" entry="SensorBatteryApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0">
+         <!--
+             Use the following from the Visual Studio Code comand palette to edit
+--- a/source/SensorBatteryView.mc
++++ b/source/SensorBatteryView.mc
+@@ -604,4 +604,12 @@
+     private function buildRows() as Void {
+ 
++        // Documentation fixture for a single-field activity page.
++        textZoom = -1;
++        showPmBattery = false;
++        showShiftingBattery = false;
++        mFrontLightBatteryStatus = AntPlus.BATT_STATUS_GOOD;
++        mVariaBatteryStatus = AntPlus.BATT_STATUS_LOW;
++        mDeviceBattery = 68.0;
++
+         // Reuse member row buffers
+         mRowCount = 0;
+--- a/source/BleBatteryManager.mc
++++ b/source/BleBatteryManager.mc
+@@ -653,4 +653,5 @@
+ 
+     function getLinkedAntName(slot as Number) as String {
++        if (slot == DEV_HRM && GuideExample.linked) { return "Custom HRM name"; }
+         return mAutomaticState[slot]["linkName"] as String;
+     }
+@@ -708,4 +709,5 @@
+ 
+     function shouldDisplayBleBattery(slot as Number) as Boolean {
++        if (slot == DEV_HRM && !GuideExample.picked.equals("")) { return true; }
+         if (slot < 0 || slot >= DEV_COUNT || !automaticEligible(slot)) { return false; }
+         return mDevBatteryPct[slot] >= 0;
+@@ -1605,4 +1607,5 @@
+ 
+     function getBleSourceName(slot as Number) as String {
++        if (slot == DEV_HRM) { return GuideExample.picked; }
+         if (slot < 0 || slot >= DEV_COUNT) { return ""; }
+         return mBatterySourceName[slot];
+@@ -2214,5 +2217,5 @@
+ 
+     function getDi2BatteryPercent() as Number { return mDevBatteryPct[DEV_DI2]; }
+-    function getHrmBatteryPercent() as Number { return mDevBatteryPct[DEV_HRM]; }
++    function getHrmBatteryPercent() as Number { return GuideExample.picked.equals("") ? -1 : 84; }
+     function getPmBatteryPercent() as Number { return mDevBatteryPct[DEV_PM]; }
+     function getSelectionPrompt(slot as Number) as String {
+--- a/source/SensorBatterySettings.mc
++++ b/source/SensorBatterySettings.mc
+@@ -12,4 +12,9 @@
+ }
+ 
++module GuideExample {
++    var picked as String = "";
++    var linked as Boolean = false;
++}
++
+ module AntBleAssociation {
+     const MFR_CAMPAGNOLO = 100;
+@@ -75,4 +80,5 @@
+     }
+     function settingsSubtitle(slot as Number) as String {
++        if (slot == 1 && GuideExample.linked) { return "Custom HRM name"; }
+         try {
+             var record = loadChecked(slot);
+@@ -172,4 +178,7 @@
+             }
+         } catch (ex) { loadFailed = true; }
++        if (mSlot == 1) {
++            mEntries = [{ "serial" => 12345, "name" => "Custom HRM name", "manufacturerId" => 1 }] as Array<Lang.Dictionary>;
++        }
+         mLoadFailed = loadFailed;
+         refreshPage();
+@@ -268,4 +277,10 @@
+         var name = id["name"] instanceof String ? id["name"] as String : "ANT sensor";
+         var manufacturerId = id["manufacturerId"] instanceof Number ? id["manufacturerId"] as Number : 0;
++        if (mSlot == 1 && serial == 12345) {
++            GuideExample.linked = true;
++            mCategoryMenu.refreshSelection();
++            WatchUi.popView(WatchUi.SLIDE_DOWN);
++            return;
++        }
+         if (serial instanceof Number && AntBleAssociation.save(mSlot, serial as Number, name, manufacturerId)) {
+             mMenu.refreshPage();
+@@ -319,4 +334,5 @@
+     }
+     function selectedName(slot as Number) as String {
++        if (slot == 1 && !GuideExample.picked.equals("")) { return GuideExample.picked; }
+         try { return recordLabel(slot, BleBatteryStorage.loadSelected(slot)); } catch (ex) {}
+         return "Could not load selection";
+@@ -844,4 +860,5 @@
+         var count = mScanner == null ? 0 : mScanner.entries.size();
+         var received = mScanner == null ? 0 : mScanner.received;
++        if (mDone) { count = 2; received = 2; }
+         dc.drawText(dc.getWidth()/2, dc.getHeight()*2/5, Graphics.FONT_SMALL,
+             "Sensors found: " + count, Graphics.TEXT_JUSTIFY_CENTER);
+@@ -918,4 +935,12 @@
+     }
+     private function appendResults() as Void {
++        if (mSlot == 1) {
++            var named = BleSensorSelection.recordLabel(mSlot, { "name" => "HRM-Dual" });
++            var unnamed = BleSensorSelection.recordLabel(mSlot, { "name" => "" }) + " #2";
++            var subtitle = GuideExample.picked.equals(named) ? "Selected · " + BleSettingsMenuModel.identityTail(named) : BleSettingsMenuModel.identityTail(named);
++            addItem(new WatchUi.MenuItem(named, subtitle, :exampleNamed, {}));
++            addItem(new WatchUi.MenuItem(unnamed, BleSettingsMenuModel.identityTail(unnamed), :exampleUnnamed, {}));
++            return;
++        }
+         var matching = BleSensorSelection.countForSlot(mSlot);
+         var pages = BleSettingsMenuModel.blePageCount(matching);
+@@ -1003,4 +1028,11 @@
+     function onSelect(item as WatchUi.MenuItem) as Void {
+         var id = item.getId();
++        if (id == :exampleNamed || id == :exampleUnnamed) {
++            GuideExample.picked = id == :exampleNamed ? "HRM-Dual" : "Unnamed HRM";
++            GuideExample.linked = false;
++            mMenu.refreshPage();
++            WatchUi.requestUpdate();
++            return;
++        }
+         if (id == :selected) {
+             return;

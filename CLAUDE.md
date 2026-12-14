@@ -18,11 +18,11 @@ Garmin Connect IQ **data field** that shows battery levels for ANT+ and BLE cycl
 SensorBatteryApp
   └── SensorBatteryView (DataField)
         ├── ANT+ listeners (PM, shifting, lights, cadence, speed, radar)
-        ├── BleBatteryManager (HRM / PM / Di2 round-robin BLE)
+        ├── BleBatteryManager (queued HRM / PM / Di2 BLE sampling)
         └── onUpdate row rendering (reused buffers, font ladder)
 ```
 
-BLE pairing **must** happen in `compute()`, not in scan callbacks (Garmin VM crash CIQQA-4261).
+BLE pairing **must** happen in `compute()`, not in scan callbacks (Garmin VM crash CIQQA-4261). Manual requests take priority, then newly eligible activity sensors in arrival order, then periodic refreshes and retries by due time.
 
 ## Detailed documentation
 

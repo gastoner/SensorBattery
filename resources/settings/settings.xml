@@ -1,4 +1,5 @@
 <settings>
+    <group id="sensors" title="@Strings.settingsSensors" description="@Strings.settingsSensorsDescription">
     <setting propertyKey="@Properties.showPmBattery" title="@Strings.showPmBattery">
         <settingConfig type="boolean"/>
     </setting>
@@ -38,7 +39,9 @@
     <setting propertyKey="@Properties.showDeviceBattery" title="@Strings.showDeviceBattery">
         <settingConfig type="boolean"/>
     </setting>
+    </group>
 
+    <group id="display" title="@Strings.settingsDisplay" description="@Strings.settingsDisplayDescription">
     <setting propertyKey="@Properties.textZoom" title="@Strings.textZoom">
         <settingConfig type="list">
             <listEntry value="-2">Larger (2x)</listEntry>
@@ -47,14 +50,6 @@
             <listEntry value="1">Smaller</listEntry>
             <listEntry value="2">Smaller (2x)</listEntry>
         </settingConfig>
-    </setting>
-
-    <setting propertyKey="@Properties.rescanSensors" title="@Strings.rescanSensors">
-        <settingConfig type="boolean"/>
-    </setting>
-
-    <setting propertyKey="@Properties.debugMode" title="@Strings.debugMode">
-        <settingConfig type="boolean"/>
     </setting>
 
     <setting propertyKey="@Properties.pmPosition" title="@Strings.pmPosition">
@@ -160,4 +155,11 @@
             <listEntry value="8">8</listEntry>
         </settingConfig>
     </setting>
+    </group>
+
+    <group id="advanced" title="@Strings.settingsAdvanced" description="@Strings.settingsAdvancedDescription">
+    <setting propertyKey="@Properties.debugMode" title="@Strings.debugMode">
+        <settingConfig type="boolean"/>
+    </setting>
+    </group>
 </settings>

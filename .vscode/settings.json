@@ -1,6 +1,10 @@
 {
-    "monkeyC.testDevices": [
-        "edge530",
-        "edge1050"
-    ]
+  "monkeyC.testDevices": [
+    "fr965",
+    "fenix7",
+    "fenix847mm",
+    "edge530",
+    "edge1040",
+    "edge1050"
+  ]
 }

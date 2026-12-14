@@ -7,7 +7,7 @@ Sensor Battery is a Connect IQ **data field** (`type="datafield"` in `manifest.x
 ```mermaid
 flowchart TB
   App[SensorBatteryApp] --> View[SensorBatteryView]
-  App --> Pairing[SensorBatteryPairingDelegate on API 5.1+]
+  App --> Settings[BleSensorSettings selector]
   View --> AntListeners[ANT+ Listeners]
   View --> BleMgr[BleBatteryManager]
   AntListeners --> AntPlus[AntPlus APIs]
@@ -23,7 +23,7 @@ flowchart TB
 | `SensorBatteryView.mc` | Data field UI, ANT+ listeners, row rendering |
 | `SensorBatteryBackground.mc` | White background drawable |
 | `BleBatteryManager.mc` | BLE scan/pair/read state machine and selected-device storage |
-| `SensorBatteryPairing.mc` | Garmin native picker delegate and scan adapter |
+| `SensorBatterySettings.mc` | On-watch grouped selector and BLE scanner |
 | `TextOverflow.mc` | Fixed row geometry and horizontal scroll timing helpers |
 
 ## SensorBatteryView
@@ -45,7 +45,7 @@ Lifecycle is managed in `syncSensorLifecycle()` — listeners are created/destro
 
 ### Display pipeline
 
-1. `compute()` — run ANT+ battery polling, BLE identity feed and sampling, then light/device battery polling in separate stages
+1. `compute()` — run ANT+ battery polling and BLE sampling, then light/device battery polling in separate stages
 2. `onUpdate()` / `onUpdateInner()` — build and sort the reused row buffers, measure the actual field bounds, then draw clipped rows using the adaptive font ladder
 
 Row buffers are reused each frame to avoid allocations on constrained devices.
@@ -57,22 +57,11 @@ clip follows the available horizontal chord, so rows near the vertical center
 get more width. Movement follows the normal redraw cadence and uses no animation
 timer.
 
-The compute stages return before the next stage runs. This releases ANT+ polling
-locals before the nested registry-to-BLE identity feed, avoiding stack exhaustion
-on the Edge 530.
-
-### Identity feed (ANT → BLE)
-
-`feedAntIdsToBleMgr()` and related helpers push registered sensor IDs, names, and optional BLE addresses from Garmin's sensor registry into `BleBatteryManager`. This lets BLE scans match the correct HRM, power meter, or Di2 unit when multiple devices are nearby.
-
-Key methods:
-- `maybeFeedAntIdsToBleMgr()` — throttled full feed (every 15 ticks)
-- `pushLiveHrmAntTarget()` — updates live HRM ANT ID when HR data is active
-- `pushLiveAntIdsCheap()` — lightweight live ID updates for PM and Di2
+ANT subscriptions and BLE battery sampling run independently. BLE identities come from an explicit app selection. Optional per-category ANT links store the paired ANT serial and selected BLE identity together, so the user can choose its custom display name without changing Garmin's activity sensor connection. Associations are label metadata only: missing, mismatched or unreadable links do not block selected BLE sampling or invalidate readings. Every BLE category is eligible whenever it is enabled and selected; no live HR, power or ANT connection is required, so batteries can be read when not riding. Di2 is additionally blocked when live ANT shifting is known SRAM/Campagnolo, and has no ANT link: Edge does not share a natively paired Di2 with the data field's ANT channel, so there is no ANT identity to link. A selected Di2 is labelled `DI2:<BLE serial>`.
 
 ## BleBatteryManager
 
-Manages BLE battery reads for three device types in a round-robin:
+Manages BLE battery reads for three selected device types, serializing work through a bounded per-category request queue:
 
 | Slot | Device | Refresh interval |
 |------|--------|------------------|
@@ -80,11 +69,26 @@ Manages BLE battery reads for three device types in a round-robin:
 | `DEV_PM` (2) | Power meter | 7200 ticks |
 | `DEV_DI2` (0) | Shimano Di2 | 7200 ticks |
 
+Manual requests take priority, followed by newly eligible selections in arrival
+order. Periodic refreshes and retries follow by due time; simultaneous
+eligibility (e.g. at start-up) uses HRM → PM → Di2 as a deterministic tie-break.
+A shared presence scan (10 ticks) first finds which due selections are
+advertising; seen sensors are sampled one at a time, reusing the seen
+advertisement, and unseen ones are marked "Not advertising" and retried.
+Duplicate requests promote existing work, while active samples keep their
+original deadlines. The queue and its debug display use the same selector.
+
 ### Phase state machine
 
-When several slots need sampling, phases run in priority order: HRM → HRM_WAIT → PM → PM_WAIT → Di2 → DI2_WAIT → IDLE.
+When several slots need sampling, only one runs at a time. A three-tick settling pause follows each attempt. A failed sample is retried once after 30 compute ticks, then at the category's normal refresh interval; the last successful value stays displayed until a new successful read replaces it.
 
-Each phase: scan → pair (deferred to `compute()`, not scan callback — CIQQA-4261) → discover Battery Service → read characteristic → disconnect → next phase. Battery values remain cached for display, but no BLE device intentionally remains connected while the manager is idle.
+Each phase: scan → pair (deferred to `compute()`, not scan callback — CIQQA-4261) → discover Battery Service → read characteristic → disconnect → next phase. A successful reading is valid only for the current activity sensor session. An intentional BLE disconnect after sampling does not end that session; an ANT disconnect, disablement, replacement or failed refresh clears the value and its source.
+
+Debug rows report manager state (`OFF`, `SCAN`, `RUN`, `ERR`, `IDLE`),
+per-device phase (`IDLE`, `PAIR`, `SUB`, `ACT`, `DISC`), operation and queued
+categories. `ACT` means the BLE connection is active; battery success is shown
+separately. Linked ANT rows use the persisted custom name. Rendering does not
+load storage or enumerate registered ANT sensors.
 
 ### Manager states
 
@@ -92,55 +96,35 @@ Each phase: scan → pair (deferred to `compute()`, not scan callback — CIQQA-
 
 Per-device states: `DS_IDLE` → `DS_PAIRING` → `DS_SUBSCRIBING` → `DS_ACTIVE` → `DS_DISCONNECTED`.
 
-### Matching
+### Selection and matching
 
-Legacy BLE discovery matches scan results against ANT candidate IDs and Garmin-stored sensor names using:
-- `MATCH_ID` — ANT ID match
-- `MATCH_STRICT` — ID + name match
-- Optional BLE address from `SensorInfo`
+The on-watch settings selector has one global scan action for HRM, Cycling Power and supported Shimano BLE services. A bounded collection of up to 32 identities lives in memory for the app session; category pages show up to eight results at a time with numeric menu IDs. Saved selections use the existing versioned per-category records. Classification uses advertised service UUID equality, documented HRM appearance, verified Shimano service identifiers, or an already saved BLE identity. Names do not determine the category.
 
-### Native selection and bonding
-
-`SensorBatteryApp.getSensorDelegate()` exposes Garmin's native sensor picker where supported. `SensorBatteryPairingDelegate` scans once for all supported HRM, Cycling Power and Shimano Di2 devices, reporting every supported identity from its live advertisement callback and keeping the scan open for 10 seconds so more devices can appear in the same pass. It deduplicates by BLE identity and does not hold a `ScanResult` for later notification after the scan callback returns. Picker labels put the full BLE name first and append `SB`, because Garmin clips long labels from the end; a selected Di2 can use its observed serial before the marker after that serial has been read and cached. Category remains in `SensorInfo.type`, not in the label. Each distinct result gets a scan-local `partNumber` so identical advertised names do not collapse to the same picker metadata; actual pairing identity remains the BLE scan result. If a Di2 has no advertised name or cached serial, the label starts with `unnamed` or its advertised BLE name. Advertisement callbacks enforce the time budget; an empty scan relies on Garmin to stop it. Pairing stores the selected scan identity, raw advertised name and security state; the activity manager matches a fresh advertisement before connecting. That identity match is sufficient for an explicit selection even when its advertisement omits the expected service UUID or Shimano metadata. On picker-capable devices the manager never connects without a selection and never falls back to another sensor. It gives the selection 45 ticks per sample, then keeps the cached reading and retries on the normal refresh schedule. A new selection may start one bonding attempt; an open read remains usable and is remembered as open. Older devices retain legacy discovery and fallback.
-
-Legacy HRM and PM discovery uses the original 45-tick sample phases, 10-tick scan
-windows, and scan pauses starting at 20 ticks and capped at 120. Each callback
-filters advertisements by category, compares compatible BLE names against ANT
-candidate IDs, and selects the active-ID match first, another registered-ID
-match second, or otherwise the strongest compatible signal. Garmin display
-names do not affect that identity matching. Discovery does not require activity
-heart-rate data or a connected ANT power listener. Refresh intervals remain
-1200 ticks for HRM and 7200 for PM/Di2, including readings obtained through
-legacy signal fallback.
-
-A callback hands its fresh winner to the next `compute()` tick. It does not wait
-through identity-ranking windows or retain native results across scan restarts.
-`pairDevice()` stays in `compute()` rather than a scan callback. Null returns and
-pairing exceptions discard the failed result and return the slot to discovery;
-connection failures release the pairing slot. A successful connection clears a
-previous transient pairing error. Debug rows show Garmin sensor names under `A:`
-and the pairing target under `P:`.
-
-Battery percentage and source name are cached together only after a successful
-read. Legacy ID matches can resolve to their Garmin display name; a selected
-sensor or legacy signal fallback uses the actual BLE-advertised name. Failed
-attempts do not rename a cached reading. Selected Di2 is trusted by its saved BLE
-identity and does not compare its serial with ANT IDs; legacy Di2 keeps Shimano
-filtering and ANT/serial verification.
+Sampling uses the selected BLE identity and reacquires a fresh matching advertisement; pairDevice() remains in compute() to avoid Garmin VM crash CIQQA-4261. Bonding is independent of selection and battery reads. ANT links associate the registered paired ANT serial with the selected BLE identity; they do not switch Garmin's activity sensor. PM display is BLE-only. Matching current ANT reports can supply Di2, SRAM/Campagnolo shifting and other ANT sensor rows while connected. Old values are cleared when the activity connection ends or a refresh fails.
 
 ## Settings integration
 
-`loadSettings()` reads Connect IQ properties and toggles sensor visibility, row positions, text zoom, debug mode, and BLE rescan flag. Changes trigger `syncSensorLifecycle()` to start/stop listeners.
+`loadSettings()` reads Connect IQ properties and toggles sensor visibility, row positions, text zoom, and debug mode. Changes trigger `syncSensorLifecycle()` to start/stop listeners.
 
 If BLE remains enabled while a category changes, `syncSensorLifecycle()` calls
 `BleBatteryManager.configure()` so its per-slot state follows the new settings.
 Turning a slot off releases that slot's connection references and discards a
 pending pairing attempt. Turning all BLE categories off stops the manager.
 
-Native picker selections are stored as one versioned dictionary per slot under
-the existing selection key. Startup still reads the prior two-key format so
-existing user selections survive the storage change.
+Selections are stored as one versioned dictionary per slot under the existing key. Startup still reads earlier formats so existing choices survive. Discovery results live for one app session and are cleared at app startup.
 
 ## Permissions
 
 From `manifest.xml`: Ant, BluetoothLowEnergy, Sensor.
+
+### Shifting connection snapshots
+
+ANT shifting counts as connected while broadcasts keep arriving in
+`onMessage`/`onShiftingUpdate` (10-second timeout). Device-state callbacks and
+the `getDeviceState()` poll only supply the device number: Edge reports `CLOSED`
+with no device number for a natively paired Di2 even while the Edge shows it
+connected. On timeout the ANT battery parts, serial and manufacturer are
+cleared. The manufacturer comes from common page 80 (`0x50`, bytes 4-5), with
+`getManufacturerInfo(0)` as a fallback. ANT shifting never gates Di2 BLE
+sampling; it only supplies manufacturer evidence for the SRAM/Campagnolo
+ANT-only path.

@@ -32,18 +32,18 @@ class SensorBatteryView extends WatchUi.DataField {
     hidden var mBikeSpeed as AntPlus.BikeSpeed?;
 
     hidden var mBleMgr as BleBatteryManager?;
+    hidden var mBleMgrStarted as Boolean = false;
 
     // PM left/right batteries (from AntPlus.BikePower)
-    private var mPmLeftBatteryStatus as AntPlus.BatteryStatusValue;
-    private var mPmLeftVoltage as Float or Null;
-    private var mPmRightBatteryStatus as AntPlus.BatteryStatusValue;
-    private var mPmRightVoltage as Float or Null;
 
     // Shifting component batteries (pre-formatted per component; reused buffer)
     private var mShiftDisplayParts as Array<String>;
     private var mShiftPartsCount as Number;
     private var mShiftPartsColor as Graphics.ColorValue;
-    private var mShiftPartsFromAnt as Boolean;
+    private var mShiftResolvedText as String;
+    private var mShiftResolvedName as String;
+    private var mShiftResolvedColor as Graphics.ColorValue;
+    private var mShiftResolvedFromAnt as Boolean;
 
     // Reused onUpdate row buffers (avoid [] each paint)
     private var mRowSortKeys as Array<Number>;
@@ -56,22 +56,7 @@ class SensorBatteryView extends WatchUi.DataField {
     private var mLayoutSignature as String;
     private var mInCompute as Boolean;
     private var mInOnUpdate as Boolean;
-
-    // Identity feed throttle / live-ID tracking
-    private const FEED_IDENTITY_INTERVAL = 15;
-    private var mNeedFullIdentityFeed as Boolean;
-    private var mFeedIdentityTick as Number;
-    private var mLastDi2AntConn as Boolean;
-    private var mLastPmAntConn as Boolean;
-    private var mLastFedDi2Num as Number;
-    private var mLastFedDi2Serial as Number;
-    private var mLastFedPmNum as Number;
-    private var mLastFedPmSerial as Number;
-    private var mLastFedHrmAntId as Number;
-    private var mDi2RegCacheValid as Boolean;
-    private var mCachedDi2RegIds as Array<Number>;
-    private var mCachedDi2RegNames as Array<String>;
-    private var mCachedDi2RegCount as Number;
+    private var mComputeStageError as String;
 
     // Rear light battery (polled from radar Device, same device as light)
     private var mVariaBatteryStatus as AntPlus.BatteryStatusValue;
@@ -113,7 +98,7 @@ class SensorBatteryView extends WatchUi.DataField {
     private var showCadence as Boolean = true;
     private var showSpeed as Boolean = true;
     private var showDeviceBattery as Boolean = true;
-    private var debugMode as Boolean = true;
+    private var debugMode as Boolean = false;
     private var textZoom as Number = 0;
 
     // Sort positions (1-8)
@@ -129,14 +114,13 @@ class SensorBatteryView extends WatchUi.DataField {
     function initialize() {
         DataField.initialize();
 
-        mPmLeftBatteryStatus = AntPlus.BATT_STATUS_INVALID;
-        mPmLeftVoltage = null;
-        mPmRightBatteryStatus = AntPlus.BATT_STATUS_INVALID;
-        mPmRightVoltage = null;
         mShiftDisplayParts = [] as Array<String>;
         mShiftPartsCount = 0;
         mShiftPartsColor = Graphics.COLOR_LT_GRAY;
-        mShiftPartsFromAnt = false;
+        mShiftResolvedText = "--";
+        mShiftResolvedName = "Shifting";
+        mShiftResolvedColor = Graphics.COLOR_LT_GRAY;
+        mShiftResolvedFromAnt = false;
         mRowSortKeys = [] as Array<Number>;
         mRowTexts = [] as Array<String>;
         mRowColors = [] as Array<Graphics.ColorValue>;
@@ -145,6 +129,7 @@ class SensorBatteryView extends WatchUi.DataField {
         mLayoutSignature = "";
         mInCompute = false;
         mInOnUpdate = false;
+        mComputeStageError = "";
         mFontXL = null;
         mFontLadder = [
             Graphics.FONT_XTINY,
@@ -153,19 +138,6 @@ class SensorBatteryView extends WatchUi.DataField {
             Graphics.FONT_MEDIUM,
             Graphics.FONT_LARGE
         ] as Array<Graphics.FontType>;
-        mNeedFullIdentityFeed = true;
-        mFeedIdentityTick = 0;
-        mLastDi2AntConn = false;
-        mLastPmAntConn = false;
-        mLastFedDi2Num = 0;
-        mLastFedDi2Serial = 0;
-        mLastFedPmNum = 0;
-        mLastFedPmSerial = 0;
-        mLastFedHrmAntId = 0;
-        mDi2RegCacheValid = false;
-        mCachedDi2RegIds = [0, 0, 0] as Array<Number>;
-        mCachedDi2RegNames = ["", "", ""] as Array<String>;
-        mCachedDi2RegCount = 0;
         mVariaBatteryStatus = AntPlus.BATT_STATUS_INVALID;
         mVariaVoltage = null;
         mFrontLightBatteryStatus = AntPlus.BATT_STATUS_INVALID;
@@ -203,8 +175,9 @@ class SensorBatteryView extends WatchUi.DataField {
         showCadence = getBoolProp("showCadence", true);
         showSpeed = getBoolProp("showSpeed", true);
         showDeviceBattery = getBoolProp("showDeviceBattery", true);
-        debugMode = true;
-        textZoom = getNumberProp("textZoom", -2);
+        debugMode = getBoolProp("debugMode", false);
+        BleScanTrace.enabled = debugMode;
+        textZoom = getNumberProp("textZoom", 0);
         if (textZoom < -2) { textZoom = -2; }
         if (textZoom > 2) { textZoom = 2; }
         pmPosition = getNumberProp("pmPosition", 1);
@@ -216,18 +189,7 @@ class SensorBatteryView extends WatchUi.DataField {
         speedPosition = getNumberProp("speedPosition", 7);
         devicePosition = getNumberProp("devicePosition", 8);
 
-        var rescan = true;
-        if (rescan) {
-            try { Properties.setValue("rescanSensors", false); } catch (ex) {}
-            mDi2RegCacheValid = false;
-            mNeedFullIdentityFeed = true;
-            if (mBleMgr != null) {
-                mBleMgr.resetForRescan();
-            }
-        }
-
         syncSensorLifecycle();
-        if (mBleMgr != null) { mNeedFullIdentityFeed = true; }
     }
 
     private function getBoolProp(key as String, fallback as Boolean) as Boolean {
@@ -277,17 +239,20 @@ class SensorBatteryView extends WatchUi.DataField {
         if (needBle && mBleMgr == null) {
             try {
                 mBleMgr = new BleBatteryManager(showShiftingBattery, showHrm, showPmBattery);
-                mBleMgr.start();
+                // Native BLE profile registration is deferred until the first
+                // activity compute tick. This keeps view construction safe in
+                // Test Explorer and while settings are opened before activity.
+                mBleMgrStarted = false;
             } catch (ex) {
                 mBleMgr = null;
+                mBleMgrStarted = false;
             }
-            mNeedFullIdentityFeed = true;
-            mDi2RegCacheValid = false;
         } else if (needBle && mBleMgr != null) {
             mBleMgr.configure(showShiftingBattery, showHrm, showPmBattery);
         } else if (!needBle && mBleMgr != null) {
-            mBleMgr.stop();
+            if (mBleMgrStarted) { mBleMgr.stop(); }
             mBleMgr = null;
+            mBleMgrStarted = false;
         }
 
         if (showVaria || showFrontLight) {
@@ -357,65 +322,67 @@ class SensorBatteryView extends WatchUi.DataField {
         ] as Array<Graphics.FontType>;
     }
 
-    function compute(info as Activity.Info) as Void {
-        if (SensorBatteryPairingInfo.isNativeScanActive()) {
-            if (mBleMgr != null) { mBleMgr.pauseForNativePicker(); }
-            return;
+    function onShow() as Void {
+        // Garmin may dismiss settings without invoking the root menu's Back handler.
+        if (BleSensorSelection.isScanActive()) { getApp().finishSettings(); }
+    }
+
+    function pauseBleForSettings() as Void {
+        if (mBleMgr != null && mBleMgrStarted) { mBleMgr.pauseForSettingsScan(); }
+    }
+
+    function resumeBleAfterSettings() as Void {
+        if (mBleMgr != null) {
+            mBleMgr.settingsSelectionChanged();
+            // A redraw may happen before the next activity compute tick.
+            mHrBatteryPercent = mBleMgr.shouldDisplayBleBattery(1) ? mBleMgr.getHrmBatteryPercent() : -1;
+            mPmBleBatteryPercent = mBleMgr.shouldDisplayBleBattery(2) ? mBleMgr.getPmBatteryPercent() : -1;
+            resolveShiftingBattery();
         }
+    }
+
+    function refreshBleSensor(slot as Number) as Number {
+        if (mBleMgr == null) { return BatteryRefreshResult.UNAVAILABLE; }
+        return mBleMgr.refreshSelectedSensor(slot);
+    }
+
+    function refreshAllBleSensors() as Array<Number> {
+        if (mBleMgr == null) { return BatteryRefreshResult.unavailableCounts(); }
+        return mBleMgr.refreshAllSelectedSensors();
+    }
+
+    function stopBleForApp() as Void {
+        if (mBleMgr != null) {
+            if (mBleMgrStarted) { mBleMgr.stop(); }
+            mBleMgr = null;
+            mBleMgrStarted = false;
+        }
+    }
+
+    function compute(info as Activity.Info) as Void {
         // ANT callbacks can request a redraw while a data-field tick is still
         // polling device status. Ignore nested ticks rather than growing the
         // Monkey C stack through another polling/render cycle.
         if (mInCompute) { return; }
         mInCompute = true;
-        try {
-            // Release each polling stage's locals before the nested identity feed.
-            // Keeping all sensor locals on the stack overflows on Edge 530.
-            computeAntBatteries();
-            computeBleBatteries();
-            computeLightAndDeviceBatteries();
-        } catch (ex) {
-        }
+        mComputeStageError = "";
+        // Keep each poll failure local so one sensor family cannot suppress
+        // battery updates from the later stages.
+        try { computeAntBatteries(); } catch (exAnt) { mComputeStageError = "ANT"; }
+        try { computeBleBatteries(); } catch (exBle) { mComputeStageError = "BLE"; }
+        try { computeLightAndDeviceBatteries(); } catch (exLight) { mComputeStageError = "Light"; }
+        try { resolveShiftingBattery(); } catch (exShift) { mComputeStageError = "Shift"; }
         mInCompute = false;
     }
 
     private function computeAntBatteries() as Void {
-        if (mBikePower != null) {
-            try {
-                var bp = mBikePower as AntPlus.BikePower;
-                var ids = bp.getComponentIdentifiers();
-                if (ids != null && ids.size() > 0) {
-                    var batt = bp.getBatteryStatus(ids[0]);
-                    if (batt != null && batt.batteryStatus != null) {
-                        mPmLeftBatteryStatus = batt.batteryStatus;
-                        if (batt.batteryVoltage != null) { mPmLeftVoltage = batt.batteryVoltage as Float; }
-                    }
-                    if (ids.size() > 1) {
-                        var batt2 = bp.getBatteryStatus(ids[1]);
-                        if (batt2 != null && batt2.batteryStatus != null) {
-                            mPmRightBatteryStatus = batt2.batteryStatus;
-                            if (batt2.batteryVoltage != null) { mPmRightVoltage = batt2.batteryVoltage as Float; }
-                        }
-                    }
-                }
-                if (mPmRightBatteryStatus == AntPlus.BATT_STATUS_INVALID) {
-                    for (var probe = 0; probe < 8 && mPmRightBatteryStatus == AntPlus.BATT_STATUS_INVALID; probe++) {
-                        var alreadyUsed = false;
-                        if (ids != null) {
-                            for (var j = 0; j < ids.size(); j++) {
-                                if (ids[j] == probe) { alreadyUsed = true; break; }
-                            }
-                        }
-                        if (alreadyUsed) { continue; }
-                        var pb = bp.getBatteryStatus(probe);
-                        if (pb != null && pb.batteryStatus != null && pb.batteryStatus != AntPlus.BATT_STATUS_INVALID) {
-                            mPmRightBatteryStatus = pb.batteryStatus;
-                            if (pb.batteryVoltage != null) { mPmRightVoltage = pb.batteryVoltage as Float; }
-                        }
-                    }
-                }
-            } catch (ex) {}
+        refreshShiftingConnection();
+        mShiftPartsCount = 0;
+        mShiftPartsColor = Graphics.COLOR_LT_GRAY;
+        if (mBikeCadenceListener == null || !mBikeCadenceListener.isConnected()) {
+            mCadenceBatteryStatus = AntPlus.BATT_STATUS_INVALID;
+            mCadenceVoltage = null;
         }
-
         if (mBikeCadence != null && mBikeCadenceListener != null && mBikeCadenceListener.isConnected()) {
             try {
                 var cad = mBikeCadence as AntPlus.BikeCadence;
@@ -430,6 +397,10 @@ class SensorBatteryView extends WatchUi.DataField {
             } catch (ex) {}
         }
 
+        if (mBikeSpeedListener == null || !mBikeSpeedListener.isConnected()) {
+            mSpeedBatteryStatus = AntPlus.BATT_STATUS_INVALID;
+            mSpeedVoltage = null;
+        }
         if (mBikeSpeed != null && mBikeSpeedListener != null && mBikeSpeedListener.isConnected()) {
             try {
                 var spd = mBikeSpeed as AntPlus.BikeSpeed;
@@ -476,9 +447,6 @@ class SensorBatteryView extends WatchUi.DataField {
                 if (partsCount > 0) {
                     mShiftPartsCount = partsCount;
                     mShiftPartsColor = batteryStatusToColor(worst);
-                    mShiftPartsFromAnt = true;
-                } else {
-                    mShiftPartsFromAnt = false;
                 }
             } catch (ex) {
             }
@@ -486,47 +454,54 @@ class SensorBatteryView extends WatchUi.DataField {
 
     }
 
+    private function refreshShiftingConnection() as Void {
+        if (mShifting == null || mShiftingListener == null) { return; }
+        try {
+            mShiftingListener.expireIfSilent();
+            // A data field can start after Garmin has already connected; poll for the device number.
+            var state = mShifting.getDeviceState();
+            if (state != null) { mShiftingListener.applyDeviceNumber(state.deviceNumber); }
+        } catch (exState) { mComputeStageError = "Shift state"; }
+    }
+
     private function computeBleBatteries() as Void {
         if (mBleMgr != null) {
-            var hrLive = false;
-            if (Toybox.Activity has :getActivityInfo) {
-                try {
-                    var act = Activity.getActivityInfo();
-                    if (act != null && act.currentHeartRate != null) {
-                        hrLive = true;
-                    }
-                } catch (exHr) {}
+            if (!mBleMgrStarted) {
+                mBleMgrStarted = true;
+                try { mBleMgr.start(); } catch (exStart) {}
             }
-            mBleMgr.setHrDataLive(hrLive);
-            pushLiveHrmAntTarget(hrLive);
-            maybeFeedAntIdsToBleMgr();
-            if (mShiftPartsFromAnt) {
-                var di2Stored = mBleMgr.getStoredDi2Name();
-                var di2Current = mBleMgr.getDi2DeviceName();
-                if (!di2Stored.equals("") || !di2Current.equals("")) {
-                    mBleMgr.setDi2NotNeeded();
+            var shiftManufacturer = 0;
+            if (mShiftingListener != null && mShiftingListener.isConnected()) {
+                shiftManufacturer = mShiftingListener.getManufacturerId();
+                if (shiftManufacturer <= 0 && mShifting != null) {
+                    try {
+                        var manufacturerInfo = mShifting.getManufacturerInfo(0);
+                        if (manufacturerInfo != null && manufacturerInfo.manufacturerId instanceof Number) {
+                            shiftManufacturer = manufacturerInfo.manufacturerId as Number;
+                        }
+                    } catch (exMfr) {}
                 }
             }
-            try {
-                mBleMgr.compute();
-            } catch (exBle) {}
-            var di2Pct = mBleMgr.getDi2BatteryPercent();
-            if (di2Pct >= 0 && !mShiftPartsFromAnt) {
-                setShiftPart(0, di2Pct.format("%d") + "%");
-                mShiftPartsCount = 1;
-                mShiftPartsColor = percentToColor(di2Pct);
-            }
+            mBleMgr.setShiftingManufacturer(shiftManufacturer);
+            mBleMgr.compute();
         }
 
         if (mBleMgr != null) {
-            var hrmPct = mBleMgr.getHrmBatteryPercent();
+            var hrmPct = mBleMgr.shouldDisplayBleBattery(1) ? mBleMgr.getHrmBatteryPercent() : -1;
             mHrBatteryPercent = hrmPct;
-            var pmBlePct = mBleMgr.getPmBatteryPercent();
+            var pmBlePct = mBleMgr.shouldDisplayBleBattery(2) ? mBleMgr.getPmBatteryPercent() : -1;
             mPmBleBatteryPercent = pmBlePct;
+        } else {
+            mHrBatteryPercent = -1;
+            mPmBleBatteryPercent = -1;
         }
     }
 
     private function computeLightAndDeviceBatteries() as Void {
+        mVariaBatteryStatus = AntPlus.BATT_STATUS_INVALID;
+        mVariaVoltage = null;
+        mFrontLightBatteryStatus = AntPlus.BATT_STATUS_INVALID;
+        mFrontLightVoltage = null;
         if (mBikeRadar != null && mBikeRadarListener != null && mBikeRadarListener.isConnected()) {
             try {
                 var radar = mBikeRadar as AntPlus.BikeRadar;
@@ -553,6 +528,15 @@ class SensorBatteryView extends WatchUi.DataField {
             }
         }
 
+        if (mLightNetwork != null && mLightNetworkListener != null) {
+            var ln = mLightNetwork as AntPlus.LightNetwork;
+            try {
+                var networkState = ln.getNetworkState();
+                var bikeLights = ln.getBikeLights();
+                mLightNetworkListener.syncNetworkSnapshot(
+                    networkState == AntPlus.LIGHT_NETWORK_STATE_FORMED, bikeLights);
+            } catch (exMembership) {}
+        }
         if (mLightNetwork != null && mLightNetworkListener != null && mLightNetworkListener.isNetworkFormed()) {
             var ln = mLightNetwork as AntPlus.LightNetwork;
             if (mVariaBatteryStatus == AntPlus.BATT_STATUS_INVALID && mLightNetworkListener.hasRearLight()) {
@@ -583,31 +567,6 @@ class SensorBatteryView extends WatchUi.DataField {
                 } catch (ex) {
                 }
             }
-            if (mFrontLightBatteryStatus == AntPlus.BATT_STATUS_INVALID) {
-                try {
-                    var ids = ln.getComponentIdentifiers();
-                    if (ids != null) {
-                        var rearIdx = mLightNetworkListener.getRearIndex();
-                        for (var i = 0; i < ids.size(); i++) {
-                            if (rearIdx != null && ids[i] == rearIdx) {
-                                continue;
-                            }
-                            if (frontIdx != null && ids[i] == frontIdx) {
-                                continue;
-                            }
-                            var batt = ln.getBatteryStatus(ids[i]);
-                            if (batt != null && batt.batteryStatus != null) {
-                                mFrontLightBatteryStatus = batt.batteryStatus;
-                                if (batt.batteryVoltage != null) {
-                                    mFrontLightVoltage = batt.batteryVoltage as Float;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                } catch (ex) {
-                }
-            }
         }
 
         var stats = System.getSystemStats();
@@ -621,6 +580,7 @@ class SensorBatteryView extends WatchUi.DataField {
         if (mInOnUpdate) { return; }
         mInOnUpdate = true;
         try {
+            dc.clearClip();
             var width = dc.getWidth();
             var height = dc.getHeight();
             var obscurityFlags = getObscurityFlags();
@@ -631,6 +591,7 @@ class SensorBatteryView extends WatchUi.DataField {
             drawRows(dc, width, height, obscurityFlags);
         } catch (ex) {
             try {
+                dc.clearClip();
                 var width = dc.getWidth();
                 var height = dc.getHeight();
                 dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_WHITE);
@@ -645,20 +606,7 @@ class SensorBatteryView extends WatchUi.DataField {
         // Reuse member row buffers
         mRowCount = 0;
 
-        // Keep scan diagnostics on a dedicated compact page. Mixing up to
-        // eight BLE results with every ANT debug row made the normal layout
-        // too dense on the watch and could leave rows with no drawable height.
-        if (debugMode && SensorBatteryScanDiagnostics.hasScanRun()) {
-            var scanRows = SensorBatteryScanDiagnostics.loadRows();
-            if (scanRows.size() == 0) {
-                addRow(0, "BLE scan: no results captured", Graphics.COLOR_LT_GRAY);
-            } else {
-                for (var scanIndex = 0; scanIndex < scanRows.size(); scanIndex++) {
-                    addRow(scanIndex, "BLE " + scanRows[scanIndex], Graphics.COLOR_DK_BLUE);
-                }
-            }
-            return;
-        }
+        if (debugMode && mBleMgr != null) { addBleStatusRows(); }
 
         if (showPmBattery && debugMode) {
             var dbg = buildPmDebugText();
@@ -666,31 +614,14 @@ class SensorBatteryView extends WatchUi.DataField {
         } else if (showPmBattery) {
             var pmLabel = "PM";
             if (mBleMgr != null) {
-                var n = mBleMgr.getPreferredDisplayName(2);
+                var n = categorySensorDisplayName(2);
                 if (!n.equals("")) { pmLabel = n; }
             }
-            if (mPmBleBatteryPercent >= 0) {
+            var blePreferred = mBleMgr != null && mBleMgr.shouldDisplayBleBattery(2);
+            if (mPmBleBatteryPercent >= 0 && blePreferred) {
                 var pmText = pmLabel + ": " + mPmBleBatteryPercent.format("%d") + "%";
                 var pmColor = percentToColor(mPmBleBatteryPercent);
                 addRow(pmPosition * 10, pmText, pmColor);
-            } else if (mBleMgr == null || mBleMgr.requiresSensorSelection(2) || mBleMgr.isPmBleExhausted()) {
-                var hasDualBattery = (mPmRightBatteryStatus != AntPlus.BATT_STATUS_INVALID);
-                if (hasDualBattery) {
-                    var lPct = batteryStatusToString(mPmLeftBatteryStatus);
-                    var rPct = batteryStatusToString(mPmRightBatteryStatus);
-                    var worstStatus = worstBatteryStatus(mPmLeftBatteryStatus, mPmRightBatteryStatus);
-                    var pmColor = batteryStatusToColor(worstStatus);
-                    var pmText = pmLabel + ": " + lPct + " | " + rPct;
-                    addRow(pmPosition * 10, pmText, pmColor);
-                } else if (mPmLeftBatteryStatus != AntPlus.BATT_STATUS_INVALID) {
-                    var pctStr = batteryStatusToString(mPmLeftBatteryStatus);
-                    var pmText = pmLabel + ": " + pctStr;
-                    addRow(pmPosition * 10, pmText, batteryStatusToColor(mPmLeftBatteryStatus));
-                } else {
-                    addRow(pmPosition * 10,
-                        mBleMgr != null && !mBleMgr.getSelectionPrompt(2).equals("")
-                            ? categorySelectionPrompt("PM", 2) : pmLabel + ": --", Graphics.COLOR_LT_GRAY);
-                }
             } else {
                 addRow(pmPosition * 10,
                     mBleMgr != null && !mBleMgr.getSelectionPrompt(2).equals("")
@@ -704,40 +635,20 @@ class SensorBatteryView extends WatchUi.DataField {
                 for (var r = 0; r < dbgRows.size(); r++) {
                     addRow(shifterPosition * 10 + r, dbgRows[r] as String, Graphics.COLOR_DK_BLUE);
                 }
+                if (mShiftResolvedFromAnt) {
+                    addRow(shifterPosition * 10 + dbgRows.size(),
+                        mShiftResolvedName + ": " + mShiftResolvedText, mShiftResolvedColor);
+                }
             } else {
-                var shiftLabel = "Shift";
-                if (mBleMgr != null) {
-                    var dn = mBleMgr.getPreferredDisplayName(0);
-                    if (dn.equals("")) { dn = mBleMgr.getDi2DeviceName(); }
-                    if (!dn.equals("")) { shiftLabel = "Shift(" + dn + ")"; }
-                }
-                var shiftText = shiftLabel + ": ";
-                var shiftColor = mShiftPartsColor;
-                if (mShiftPartsCount > 0) {
-                    for (var i = 0; i < mShiftPartsCount; i++) {
-                        if (i > 0) { shiftText = shiftText + "/"; }
-                        shiftText = shiftText + mShiftDisplayParts[i];
-                    }
-                } else if (mShiftingListener != null && mShiftingListener.getRawBatteryCount() > 0) {
-                    var parts = buildRawShiftParts(mShiftingListener.getRawBatteryCount(),
-                        mShiftingListener);
-                    shiftText = shiftText + parts;
-                    shiftColor = batteryStatusToColor(mShiftingListener.getBatteryStatus());
-                } else if (mShiftingListener != null && mShiftingListener.getBatteryStatus() != AntPlus.BATT_STATUS_INVALID) {
-                    shiftText = shiftText + batteryStatusToString(mShiftingListener.getBatteryStatus());
-                    shiftColor = batteryStatusToColor(mShiftingListener.getBatteryStatus());
-                } else {
-                    var selectionPrompt = mBleMgr != null ? mBleMgr.getSelectionPrompt(0) : "";
-                    shiftText = selectionPrompt.equals("") ? shiftText + "--" : "Di2: " + selectionPrompt;
-                }
-                addRow(shifterPosition * 10 + 1, shiftText, shiftColor);
+                var shiftText = mShiftResolvedName + ": " + mShiftResolvedText;
+                addRow(shifterPosition * 10 + 1, shiftText, mShiftResolvedColor);
             }
         }
 
         if (showVaria) {
             if (debugMode) {
                 var dbg = buildRearDebugText();
-                addRow(rearPosition * 10 + 3, dbg, Graphics.COLOR_DK_BLUE);
+                addRow(rearPosition * 10 + 3, dbg, batteryDebugColor(mVariaBatteryStatus));
             } else {
                 var variaPct = batteryStatusToString(mVariaBatteryStatus);
                 var variaText = "R. Light: " + variaPct;
@@ -757,7 +668,7 @@ class SensorBatteryView extends WatchUi.DataField {
         if (showFrontLight) {
             if (debugMode) {
                 var dbg = buildFrontDebugText();
-                addRow(frontPosition * 10 + 4, dbg, Graphics.COLOR_DK_BLUE);
+                addRow(frontPosition * 10 + 4, dbg, batteryDebugColor(mFrontLightBatteryStatus));
             } else {
                 var frontPct = batteryStatusToString(mFrontLightBatteryStatus);
                 var frontText = "F. Light: " + frontPct;
@@ -775,7 +686,7 @@ class SensorBatteryView extends WatchUi.DataField {
             // In debug, HRM BLE state is on the Shift block's "HRM:" row only
             var hrmLabel = "HR";
             if (mBleMgr != null) {
-                var n = mBleMgr.getPreferredDisplayName(1);
+                var n = categorySensorDisplayName(1);
                 if (!n.equals("")) { hrmLabel = n; }
             }
             var hrmText = mBleMgr != null && !mBleMgr.getSelectionPrompt(1).equals("")
@@ -783,8 +694,16 @@ class SensorBatteryView extends WatchUi.DataField {
             var hrmColor = Graphics.COLOR_LT_GRAY as Graphics.ColorValue;
             if (mHrBatteryPercent >= 0) {
                 var hrmPctVal = mHrBatteryPercent;
-                hrmText = hrmLabel + ": " + mHrBatteryPercent.format("%d") + "%";
-                hrmColor = percentToColor(hrmPctVal);
+                // Keep showing the last successful reading while a refresh is pending or fails.
+                var currentBleHrm = mBleMgr != null && mBleMgr.shouldDisplayBleBattery(1);
+                var source = mBleMgr != null ? mBleMgr.getBleSourceName(1) : "";
+                // The battery value comes from BLE, but when this BLE sensor is
+                // linked to a Garmin ANT sensor, identify it by the ANT custom name.
+                if (mBleMgr != null && mBleMgr.getLinkedAntName(1).equals("") && !source.equals("")) { hrmLabel = source; }
+                if (currentBleHrm) {
+                    hrmText = hrmLabel + ": " + mHrBatteryPercent.format("%d") + "%";
+                    hrmColor = percentToColor(hrmPctVal);
+                }
             }
             addRow(hrmPosition * 10 + 5, hrmText, hrmColor);
         }
@@ -794,22 +713,24 @@ class SensorBatteryView extends WatchUi.DataField {
             if (mDeviceCharging) {
                 devText = devText + "+";
             }
-            addRow(devicePosition * 10 + 6, devText, percentToColor(mDeviceBattery));
+            // Keep the BLE diagnostic section immediately above Device in debug mode.
+            addRow(debugMode ? 950 : devicePosition * 10 + 6, devText, percentToColor(mDeviceBattery));
+        }
+
+        if (debugMode && !mComputeStageError.equals("")) {
+            addRow(899, "Update stage failed: " + mComputeStageError, Graphics.COLOR_RED);
         }
 
         if (showCadence) {
             if (debugMode) {
                 var dbg = buildCadenceDebugText();
-                addRow(cadencePosition * 10 + 7, dbg, Graphics.COLOR_DK_BLUE);
+                addRow(cadencePosition * 10 + 7, dbg, batteryDebugColor(mCadenceBatteryStatus));
             } else {
                 var cadText = "Cadence: --";
                 var cadColor = Graphics.COLOR_LT_GRAY as Graphics.ColorValue;
                 if (mCadenceBatteryStatus != AntPlus.BATT_STATUS_INVALID) {
-                    var cPct = batteryStatusToPercent(mCadenceBatteryStatus);
-                    if (cPct >= 0.0f) {
-                        cadText = "Cadence: " + cPct.format("%d") + "%";
-                        cadColor = percentToColor(cPct);
-                    }
+                    cadText = "Cadence: " + batteryStatusToString(mCadenceBatteryStatus);
+                    cadColor = batteryStatusToColor(mCadenceBatteryStatus);
                 }
                 addRow(cadencePosition * 10 + 7, cadText, cadColor);
             }
@@ -818,16 +739,13 @@ class SensorBatteryView extends WatchUi.DataField {
         if (showSpeed) {
             if (debugMode) {
                 var dbg = buildSpeedDebugText();
-                addRow(speedPosition * 10 + 8, dbg, Graphics.COLOR_DK_BLUE);
+                addRow(speedPosition * 10 + 8, dbg, batteryDebugColor(mSpeedBatteryStatus));
             } else {
                 var spdText = "Speed: --";
                 var spdColor = Graphics.COLOR_LT_GRAY as Graphics.ColorValue;
                 if (mSpeedBatteryStatus != AntPlus.BATT_STATUS_INVALID) {
-                    var sPct = batteryStatusToPercent(mSpeedBatteryStatus);
-                    if (sPct >= 0.0f) {
-                        spdText = "Speed: " + sPct.format("%d") + "%";
-                        spdColor = percentToColor(sPct);
-                    }
+                    spdText = "Speed: " + batteryStatusToString(mSpeedBatteryStatus);
+                    spdColor = batteryStatusToColor(mSpeedBatteryStatus);
                 }
                 addRow(speedPosition * 10 + 8, spdText, spdColor);
             }
@@ -882,7 +800,6 @@ class SensorBatteryView extends WatchUi.DataField {
             availableHeight = height - rowTop;
             rowCapacity = TextOverflow.rowCapacity(availableHeight, fontHeight);
         }
-        var rowHeight = mRowCount > 0 ? availableHeight / mRowCount : availableHeight;
         var titleWidth = safeTextWidth(width, height, rowTop / 2, obscurityFlags);
         if (titleWidth < 1) { titleWidth = 1; }
         var rowOrder = "";
@@ -913,8 +830,9 @@ class SensorBatteryView extends WatchUi.DataField {
         dc.clearClip();
 
         for (var i = 0; i < mRowCount; i++) {
-            var y = TextOverflow.rowTop(i, rowTop, rowHeight);
-            var bandHeight = i == mRowCount - 1 ? height - y : rowHeight;
+            var y = rowTop + ((i * availableHeight) / mRowCount).toNumber();
+            var nextY = rowTop + (((i + 1) * availableHeight) / mRowCount).toNumber();
+            var bandHeight = i == mRowCount - 1 ? height - y : nextY - y;
             var bandColor = mRowColors[i];
             dc.setColor(bandColor, bandColor);
             dc.fillRectangle(0, y, width, bandHeight);
@@ -952,337 +870,6 @@ class SensorBatteryView extends WatchUi.DataField {
         return safeWidth > 1 ? safeWidth : 1;
     }
 
-    // Throttle full identity rebuild; cheap live ANT ID pushes between full feeds.
-    hidden function maybeFeedAntIdsToBleMgr() as Void {
-        if (mBleMgr == null) { return; }
-
-        var di2Conn = mShiftingListener != null && mShiftingListener.isConnected();
-        var pmConn = mBikePowerListener != null && mBikePowerListener.isConnected();
-        if (di2Conn != mLastDi2AntConn || pmConn != mLastPmAntConn) {
-            mLastDi2AntConn = di2Conn;
-            mLastPmAntConn = pmConn;
-            mNeedFullIdentityFeed = true;
-        }
-
-        pushLiveAntIdsCheap();
-
-        var doFull = mNeedFullIdentityFeed;
-        if (!doFull && mBleMgr.needsIdentityRefresh()) {
-            mFeedIdentityTick = mFeedIdentityTick + 1;
-            if (mFeedIdentityTick >= FEED_IDENTITY_INTERVAL) {
-                doFull = true;
-            }
-        } else if (!mBleMgr.needsIdentityRefresh()) {
-            mFeedIdentityTick = 0;
-        }
-
-        if (doFull) {
-            feedAntIdsToBleMgr();
-            mNeedFullIdentityFeed = false;
-            mFeedIdentityTick = 0;
-        }
-    }
-
-    // Live HRM ANT serial when exactly one enabled strap — disambiguates BLE scan among registered HRMs.
-    hidden function pushLiveHrmAntTarget(hrLive as Boolean) as Void {
-        if (mBleMgr == null) { return; }
-        if (!hrLive) {
-            mBleMgr.setLiveAntTarget(1, 0);
-            mLastFedHrmAntId = 0;
-            return;
-        }
-        var antId = 0;
-        var enabledWithId = 0;
-        try {
-            var it = Sensor.getRegisteredSensors(Sensor.SENSOR_HEARTRATE);
-            var info = it.next();
-            while (info != null) {
-                var si = info as Sensor.SensorInfo;
-                if (si.enabled) {
-                    var candidateId = 0;
-                    var data = si.data;
-                    if (data != null) {
-                        var antSn = data[:antSerialNumber];
-                        if (antSn instanceof Number && (antSn as Number) > 0) {
-                            candidateId = antSn as Number;
-                        }
-                    }
-                    if (candidateId > 0) {
-                        enabledWithId++;
-                        antId = candidateId;
-                    }
-                }
-                info = it.next();
-            }
-        } catch (ex) {}
-        if (enabledWithId != 1) {
-            antId = 0;
-        }
-        if (antId > 0 && antId != mLastFedHrmAntId) {
-            mBleMgr.addCandidateId(1, antId);
-            mLastFedHrmAntId = antId;
-        }
-        mBleMgr.setLiveAntTarget(1, antId);
-    }
-
-    // Push live AntPlus deviceNumber/serial only when values change (no clearCandidates).
-    hidden function pushLiveAntIdsCheap() as Void {
-        if (mBleMgr == null) { return; }
-
-        if (mShifting != null) {
-            try {
-                var shiftSt = mShifting.getDeviceState();
-                if (shiftSt != null && shiftSt.deviceNumber != null) {
-                    var dn = shiftSt.deviceNumber as Number;
-                    if (dn > 0 && dn != mLastFedDi2Num) {
-                        mBleMgr.addCandidateId(0, dn);
-                        mLastFedDi2Num = dn;
-                    }
-                }
-            } catch (ex) {}
-            if (mShiftingListener != null) {
-                var di2Num = mShiftingListener.getDeviceNumber();
-                if (di2Num > 0 && di2Num != mLastFedDi2Num) {
-                    mBleMgr.addCandidateId(0, di2Num);
-                    mLastFedDi2Num = di2Num;
-                }
-                var di2Serial = mShiftingListener.getSerialNumber();
-                if (di2Serial > 0 && di2Serial != mLastFedDi2Serial) {
-                    mBleMgr.addCandidateId(0, di2Serial);
-                    mLastFedDi2Serial = di2Serial;
-                }
-            }
-        }
-
-        var pmLiveTarget = 0;
-        var pmConnected = mBikePowerListener != null && mBikePowerListener.isConnected();
-        if (mBikePower != null) {
-            try {
-                var st = mBikePower.getDeviceState();
-                if (st != null && st.deviceNumber != null) {
-                    var pmDn = st.deviceNumber as Number;
-                    if (pmDn > 0 && pmDn != mLastFedPmNum) {
-                        mBleMgr.addCandidateId(2, pmDn);
-                        mLastFedPmNum = pmDn;
-                    }
-                    if (pmConnected && pmDn > 0) {
-                        pmLiveTarget = pmDn;
-                    }
-                }
-            } catch (ex) {}
-            if (mBikePowerListener != null) {
-                var pmNum = mBikePowerListener.getDeviceNumber();
-                if (pmNum > 0 && pmNum != mLastFedPmNum) {
-                    mBleMgr.addCandidateId(2, pmNum);
-                    mLastFedPmNum = pmNum;
-                }
-                if (pmConnected && pmLiveTarget <= 0 && pmNum > 0) {
-                    pmLiveTarget = pmNum;
-                }
-            }
-            try {
-                var bp = mBikePower as AntPlus.BikePower;
-                var pIds = bp.getComponentIdentifiers();
-                if (pIds != null && pIds.size() > 0) {
-                    var pmProd = bp.getProductInfo(pIds[0]);
-                    if (pmProd != null && pmProd.serial != null) {
-                        var pmSer = pmProd.serial as Number;
-                        if (pmSer > 0 && pmSer != mLastFedPmSerial) {
-                            mBleMgr.addCandidateId(2, pmSer);
-                            mLastFedPmSerial = pmSer;
-                        }
-                    }
-                }
-            } catch (ex) {}
-        }
-        if (pmConnected && pmLiveTarget <= 0 && mBikePowerListener != null) {
-            var pmNumFallback = mBikePowerListener.getDeviceNumber();
-            if (pmNumFallback > 0) {
-                pmLiveTarget = pmNumFallback;
-            }
-        }
-        mBleMgr.setLiveAntTarget(2, pmLiveTarget);
-    }
-
-    // Push ALL Garmin-registered sensors + live ANT IDs into BLE manager.
-    // Match uses IDs only; Garmin names are display-only (user can rename them).
-    hidden function feedAntIdsToBleMgr() as Void {
-        if (mBleMgr == null) { return; }
-
-        mBleMgr.clearCandidates(0);
-        mBleMgr.clearCandidates(1);
-        mBleMgr.clearCandidates(2);
-
-        // Di2 = slot 0 — no Sensor.SENSOR_* type; always pull live AntPlus IDs
-        if (mShifting != null) {
-            try {
-                var shiftSt = mShifting.getDeviceState();
-                if (shiftSt != null && shiftSt.deviceNumber != null && (shiftSt.deviceNumber as Number) > 0) {
-                    mLastFedDi2Num = shiftSt.deviceNumber as Number;
-                    mBleMgr.addCandidateId(0, mLastFedDi2Num);
-                }
-            } catch (ex) {}
-            if (mShiftingListener != null) {
-                var di2Num = mShiftingListener.getDeviceNumber();
-                if (di2Num > 0) {
-                    mLastFedDi2Num = di2Num;
-                    mBleMgr.addCandidateId(0, di2Num);
-                }
-                var di2Serial = mShiftingListener.getSerialNumber();
-                if (di2Serial > 0) {
-                    mLastFedDi2Serial = di2Serial;
-                    mBleMgr.addCandidateId(0, di2Serial);
-                }
-            }
-            try {
-                var shift = mShifting as AntPlus.Shifting;
-                var sIds = shift.getComponentIdentifiers();
-                if (sIds != null) {
-                    for (var si = 0; si < sIds.size(); si++) {
-                        var prodInfo = shift.getProductInfo(sIds[si]);
-                        if (prodInfo != null && prodInfo.serial != null && (prodInfo.serial as Number) > 0) {
-                            mBleMgr.addCandidateId(0, prodInfo.serial as Number);
-                        }
-                    }
-                }
-            } catch (ex) {}
-        }
-        feedDi2RegisteredSensors();
-
-        // PM = slot 2 — live AntPlus
-        if (mBikePower != null) {
-            try {
-                var st = mBikePower.getDeviceState();
-                if (st != null && st.deviceNumber != null && (st.deviceNumber as Number) > 0) {
-                    mLastFedPmNum = st.deviceNumber as Number;
-                    mBleMgr.addCandidateId(2, mLastFedPmNum);
-                }
-            } catch (ex) {}
-            if (mBikePowerListener != null) {
-                var pmNum = mBikePowerListener.getDeviceNumber();
-                if (pmNum > 0) {
-                    mLastFedPmNum = pmNum;
-                    mBleMgr.addCandidateId(2, pmNum);
-                }
-            }
-            try {
-                var bp = mBikePower as AntPlus.BikePower;
-                var pIds = bp.getComponentIdentifiers();
-                if (pIds != null && pIds.size() > 0) {
-                    var pmProd = bp.getProductInfo(pIds[0]);
-                    if (pmProd != null && pmProd.serial != null) {
-                        mLastFedPmSerial = pmProd.serial as Number;
-                        mBleMgr.addCandidateId(2, mLastFedPmSerial);
-                    }
-                }
-            } catch (ex) {}
-        }
-
-        // All Garmin-stored sensors in each category (names for display, IDs for match).
-        // Registered-sensor IDs only — never pairDevice from :bleScanResult (stale = crash).
-        feedAllRegisteredSensors(1, Sensor.SENSOR_HEARTRATE);
-        feedAllRegisteredSensors(2, Sensor.SENSOR_BIKEPOWER);
-    }
-
-    protected function registeredSensors(sensorType as Sensor.SensorType) as Sensor.SensorInfoIterator {
-        return Sensor.getRegisteredSensors(sensorType);
-    }
-
-    hidden function feedAllRegisteredSensors(slot as Number, sensorType as Sensor.SensorType) as Void {
-        if (mBleMgr == null) { return; }
-        try {
-            var it = registeredSensors(sensorType);
-            var info = it.next();
-            while (info != null) {
-                var si = info as Sensor.SensorInfo;
-                // Only enabled sensors (same flag already used for BLE scan pair)
-                if (si.enabled) {
-                    var antId = 0;
-                    var data = si.data;
-                    if (data != null) {
-                        var antSn = data[:antSerialNumber];
-                        if (antSn instanceof Number && (antSn as Number) > 0) {
-                            antId = antSn as Number;
-                            mBleMgr.addCandidateId(slot, antId);
-                        }
-                    }
-                    if (si.name != null && !si.name.equals("")) {
-                        // Name for display only — BLE match uses antId, never this string
-                        mBleMgr.addGarminSensor(slot, si.name, antId);
-                    }
-                }
-                info = it.next();
-            }
-        } catch (ex) {}
-    }
-
-    // Shifting has no SENSOR_* type — scan all registered sensors for Di2-like entries.
-    // Cache IDs/names after first walk and refresh while identity is incomplete.
-    hidden function feedDi2RegisteredSensors() as Void {
-        if (mBleMgr == null) { return; }
-
-        if (mDi2RegCacheValid && !mBleMgr.needsIdentityRefresh()) {
-            applyCachedDi2Registered();
-            return;
-        }
-
-        mCachedDi2RegCount = 0;
-        try {
-            var it = Sensor.getRegisteredSensors(null);
-            var info = it.next();
-            while (info != null) {
-                var si = info as Sensor.SensorInfo;
-                if (si.enabled) {
-                    var nm = (si.name != null) ? si.name : "";
-                    if (nameLooksLikeDi2(nm)) {
-                        var antId = 0;
-                        var data = si.data;
-                        if (data != null) {
-                            var antSn = data[:antSerialNumber];
-                            if (antSn instanceof Number && (antSn as Number) > 0) {
-                                antId = antSn as Number;
-                                mBleMgr.addCandidateId(0, antId);
-                            }
-                        }
-                        if (!nm.equals("")) {
-                            mBleMgr.addGarminSensor(0, nm, antId);
-                        }
-                        if (mCachedDi2RegCount < mCachedDi2RegIds.size()) {
-                            mCachedDi2RegIds[mCachedDi2RegCount] = antId;
-                            mCachedDi2RegNames[mCachedDi2RegCount] = nm;
-                            mCachedDi2RegCount = mCachedDi2RegCount + 1;
-                        }
-                    }
-                }
-                info = it.next();
-            }
-            mDi2RegCacheValid = true;
-        } catch (ex) {}
-    }
-
-    hidden function applyCachedDi2Registered() as Void {
-        if (mBleMgr == null) { return; }
-        for (var i = 0; i < mCachedDi2RegCount; i++) {
-            var id = mCachedDi2RegIds[i];
-            if (id > 0) {
-                mBleMgr.addCandidateId(0, id);
-            }
-            var nm = mCachedDi2RegNames[i];
-            if (nm != null && !nm.equals("")) {
-                mBleMgr.addGarminSensor(0, nm, id);
-            }
-        }
-    }
-
-    hidden function nameLooksLikeDi2(name as String) as Boolean {
-        if (name == null || name.equals("")) { return false; }
-        // Avoid String.toLower (API 4.0+); minApiLevel is 3.3.0
-        if (name.find("di2") != null || name.find("Di2") != null || name.find("DI2") != null) { return true; }
-        if (name.find("shimano") != null || name.find("Shimano") != null) { return true; }
-        if (name.find("shift") != null || name.find("Shift") != null) { return true; }
-        return false;
-    }
-
     hidden function categorySelectionPrompt(category as String, slot as Number) as String {
         if (mBleMgr == null) { return category + ": Select BLE sensor"; }
         var prompt = mBleMgr.getSelectionPrompt(slot);
@@ -1290,29 +877,10 @@ class SensorBatteryView extends WatchUi.DataField {
         return category + ": " + prompt;
     }
 
-    // A: ANT names plus saved BLE selection | P: attempted BLE name | SN: observed BLE serial
     hidden function formatBleDebugSuffix(slot as Number, bleName as String) as String {
         if (mBleMgr == null) { return ""; }
-        var s = "";
-        var gNames = mBleMgr.getGarminNamesDebug(slot);
-        if (mBleMgr.hasSelectedSensor(slot)) {
-            var selectedName = mBleMgr.getSelectedSensorName(slot);
-            if (!selectedName.equals("")) {
-                gNames = gNames.equals("") ? selectedName : gNames + "|" + selectedName;
-            }
-        }
-        if (!gNames.equals("")) {
-            s = s + " A:" + gNames;
-        }
-        if (!bleName.equals("")) {
-            s = s + " P:" + bleName;
-        }
-        var bleSerial = mBleMgr.getObservedBleSerial(slot);
-        var selectedNameForSerial = mBleMgr.getSelectedSensorName(slot);
-        if (!bleSerial.equals("") && !selectedNameForSerial.equals("SN:" + bleSerial)) {
-            s = s + " SN:" + bleSerial;
-        }
-        return s;
+        var name = bleName.equals("") ? mBleMgr.getSelectedSensorName(slot) : bleName;
+        return name.equals("") ? "" : " · " + name;
     }
 
     hidden function buildPmDebugText() as String {
@@ -1326,17 +894,6 @@ class SensorBatteryView extends WatchUi.DataField {
                 var ids = bp.getComponentIdentifiers();
                 if (ids != null && ids.size() > 0) {
                     text = text + " x" + ids.size();
-                    for (var i = 0; i < ids.size() && i < 2; i++) {
-                        var batt = bp.getBatteryStatus(ids[i]);
-                        if (batt != null && batt.batteryStatus != null) {
-                            text = text + " " + batteryStatusToDbg(batt.batteryStatus);
-                            if (batt.batteryVoltage != null) {
-                                text = text + "/" + (batt.batteryVoltage as Float).format("%.1f") + "V";
-                            }
-                        } else {
-                            text = text + " ?";
-                        }
-                    }
                 } else {
                     text = text + " NoIds";
                 }
@@ -1344,16 +901,9 @@ class SensorBatteryView extends WatchUi.DataField {
                 text = text + " Err";
             }
         }
-        var ls = batteryStatusToDbg(mPmLeftBatteryStatus);
-        if (mPmLeftVoltage != null) {
-            ls = ls + "/" + (mPmLeftVoltage as Float).format("%.1f") + "V";
-        }
-        text = text + " L:" + ls;
-        var rs = batteryStatusToDbg(mPmRightBatteryStatus);
-        if (mPmRightVoltage != null) {
-            rs = rs + "/" + (mPmRightVoltage as Float).format("%.1f") + "V";
-        }
-        text = text + " R:" + rs;
+        var blePct = mBleMgr != null && mBleMgr.shouldDisplayBleBattery(2)
+            ? mBleMgr.getPmBatteryPercent() : -1;
+        text = text + " BLE:" + (blePct >= 0 ? blePct.format("%d") + "%" : "--");
         return text;
     }
 
@@ -1376,53 +926,50 @@ class SensorBatteryView extends WatchUi.DataField {
             } catch (ex) {}
             if (mShiftingListener != null) {
                 antText = antText + " rx" + mShiftingListener.getRawMsgCount();
-                var antDn = mShiftingListener.getDeviceNumber();
-                if (antDn > 0) {
-                    antText = antText + " #" + antDn.toString();
-                }
-                var antSn = mShiftingListener.getSerialNumber();
-                if (antSn > 0) {
-                    antText = antText + " sn" + antSn.toString();
-                }
             }
-            try {
-                var st = mShifting.getDeviceState();
-                if (st != null && st.deviceNumber != null && (st.deviceNumber as Number) > 0) {
-                    antText = antText + " d#" + (st.deviceNumber as Number).toString();
-                }
-            } catch (ex2) {}
         }
         rows.add(antText);
 
-        if (mBleMgr != null) {
-            var bleText = "BLE:" + mBleMgr.getMgrStateString() + " " + mBleMgr.getPhaseString();
-            bleText = bleText + " d" + mBleMgr.getScanDeviceCount();
-            var bleErr = mBleMgr.getErrorMsg();
-            if (!bleErr.equals("")) {
-                bleText = bleText + " E:" + bleErr;
-            }
-            rows.add(bleText);
-            var di2Pct = mBleMgr.getDi2BatteryPercent();
-            var di2Prompt = mBleMgr.getSelectionPrompt(0);
-            var di2Row = "Di2:" + mBleMgr.getDevStateString(0) +
-                (di2Pct >= 0 ? " " + di2Pct + "%" : (di2Prompt.equals("") ? " --" : " " + di2Prompt));
-            di2Row = di2Row + formatBleDebugSuffix(0, mBleMgr.getDi2PairDebugLabel());
-            rows.add(di2Row);
-            var pmPct = mBleMgr.getPmBatteryPercent();
-            var pmPrompt = mBleMgr.getSelectionPrompt(2);
-            var pmRow = "PM:" + mBleMgr.getDevStateString(2) +
-                (pmPct >= 0 ? " " + pmPct + "%" : (pmPrompt.equals("") ? " --" : " " + pmPrompt));
-            pmRow = pmRow + formatBleDebugSuffix(2, mBleMgr.getPmDeviceName());
-            rows.add(pmRow);
-            var hrmPct = mBleMgr.getHrmBatteryPercent();
-            var hrmPrompt = mBleMgr.getSelectionPrompt(1);
-            var hrmRow = "HRM:" + mBleMgr.getHrmStateString() +
-                (hrmPct >= 0 ? " " + hrmPct + "%" : (hrmPrompt.equals("") ? " --" : " " + hrmPrompt));
-            hrmRow = hrmRow + formatBleDebugSuffix(1, mBleMgr.getHrmDeviceName());
-            rows.add(hrmRow);
-        }
-
         return rows;
+    }
+
+    hidden function addBleStatusRows() as Void {
+        addRow(900, mBleMgr.getBleOverview(), Graphics.COLOR_DK_BLUE);
+        var queue = mBleMgr.getQueueDebugString();
+        if (!queue.equals("")) { addRow(901, "Q: " + queue, Graphics.COLOR_DK_BLUE); }
+        for (var i = 0; i < 3; i++) {
+            var slot = i == 0 ? 1 : (i == 1 ? 2 : 0);
+            var label = slot == 1 ? "HRM" : (slot == 2 ? "PM" : "Di2");
+            var value = mBleMgr.shouldDisplayBleBattery(slot) ?
+                (slot == 1 ? mBleMgr.getHrmBatteryPercent() :
+                    (slot == 2 ? mBleMgr.getPmBatteryPercent() : mBleMgr.getDi2BatteryPercent())) : -1;
+            var sensorName = mBleMgr.hasSelectedSensor(slot) ? mBleMgr.getDebugSensorName(slot) : "";
+            var text = formatBleDebugSensorLine(label, mBleMgr.getDevStateString(slot),
+                mBleMgr.getSampleStatus(slot), sensorName, mBleMgr.getAntLinkStatus(slot));
+            var color = value >= 0 ? percentToColor(value) : Graphics.COLOR_DK_BLUE;
+            addRow(902 + i * 2, text, color);
+            var batteryText = "Battery: " + (value >= 0 ? value.format("%d") + "%" : "--");
+            var scanDebug = mBleMgr.getScanDebug(slot);
+            if (!scanDebug.equals("")) { batteryText += " · " + scanDebug; }
+            addRow(903 + i * 2, batteryText, color);
+        }
+        var trace = BleScanTrace.last();
+        if (!trace.equals("")) { addRow(908, "Trace: " + trace, Graphics.COLOR_DK_BLUE); }
+    }
+
+    hidden function formatBleDebugSensorLine(label as String, state as String,
+        status as String, sensorName as String, linkName as String) as String {
+        var text = label + ": " + state;
+        if (!status.equals(state)) { text += " · " + status; }
+        if (!sensorName.equals("")) { text += " · " + sensorName; }
+        return text + " · L:" + linkName;
+    }
+
+    hidden function categorySensorDisplayName(slot as Number) as String {
+        if (mBleMgr == null) { return ""; }
+        // Di2 has no ANT link; its BLE serial is the identity shown.
+        var linkedName = slot == 0 ? "" : mBleMgr.getLinkedAntName(slot);
+        return linkedName.equals("") ? mBleMgr.getPreferredDisplayName(slot) : linkedName;
     }
 
     hidden function buildRearDebugText() as String {
@@ -1513,15 +1060,8 @@ class SensorBatteryView extends WatchUi.DataField {
     }
 
     hidden function batteryStatusToDbg(status as AntPlus.BatteryStatusValue) as String {
-        switch (status) {
-            case AntPlus.BATT_STATUS_NEW: return "N";
-            case AntPlus.BATT_STATUS_GOOD: return "G";
-            case AntPlus.BATT_STATUS_OK: return "K";
-            case AntPlus.BATT_STATUS_LOW: return "L";
-            case AntPlus.BATT_STATUS_CRITICAL: return "!";
-            case AntPlus.BATT_STATUS_INVALID: return "?";
-            default: return "?";
-        }
+        var pct = batteryStatusToPercent(status);
+        return pct < 0 ? "--" : pct.format("%d") + "%";
     }
 
     hidden function setShiftPart(idx as Number, text as String) as Void {
@@ -1553,12 +1093,12 @@ class SensorBatteryView extends WatchUi.DataField {
 
     hidden function shiftComponentLabel(id as Number) as String {
         switch (id) {
-            case 0: return "S";
+            case 0: return "";
             case 1: return "FD";
             case 2: return "RD";
             case 3: return "L";
             case 4: return "R";
-            case 5: return "S";
+            case 5: return "";
             case 6: return "L";
             case 7: return "R";
             case 8: return "E";
@@ -1582,12 +1122,13 @@ class SensorBatteryView extends WatchUi.DataField {
         for (var i = 0; i < count && i < 4; i++) {
             var v = listener.getRawBatteryVoltage(i);
             var s = listener.getRawBatteryStatus(i);
-            if (v < 0.5f && s < 0) { continue; }
+            var rawStatus = rawStatusToAntPlus(s);
+            if (v < 0.5f && batteryStatusToPercent(rawStatus) < 0) { continue; }
             if (!text.equals("")) { text = text + "/"; }
             var label = shiftBatteryIdLabel(i, total);
             text = text + label;
-            if (s >= 0) {
-                text = text + batteryStatusToString(rawStatusToAntPlus(s));
+            if (batteryStatusToPercent(rawStatus) >= 0) {
+                text = text + batteryStatusToString(rawStatus);
             } else if (v > 0.5f) {
                 text = text + v.format("%.1f") + "V";
             }
@@ -1623,11 +1164,16 @@ class SensorBatteryView extends WatchUi.DataField {
         return percentToColor(batteryStatusToPercent(status));
     }
 
+    private function batteryDebugColor(status as AntPlus.BatteryStatusValue) as Graphics.ColorValue {
+        return batteryStatusToPercent(status) < 0 ? Graphics.COLOR_DK_BLUE : batteryStatusToColor(status);
+    }
+
     hidden function percentToColor(pct as Number or Float) as Graphics.ColorValue {
         if (pct < 0) { return Graphics.COLOR_LT_GRAY; }
         if (pct >= 50) { return Graphics.COLOR_DK_GREEN; }
         if (pct >= 25) { return Graphics.COLOR_ORANGE; }
-        return Graphics.COLOR_RED;
+        if (pct >= 10) { return Graphics.COLOR_RED; }
+        return Graphics.COLOR_DK_RED;
     }
 
     hidden function batteryStatusToPercent(status as AntPlus.BatteryStatusValue) as Number {
@@ -1641,16 +1187,108 @@ class SensorBatteryView extends WatchUi.DataField {
         }
     }
 
+    private function resolveShiftingBattery() as Void {
+        mShiftResolvedText = "--";
+        mShiftResolvedName = (mBleMgr != null && mBleMgr.hasSelectedSensor(0)) ||
+            (mBleMgr != null && mBleMgr.getShiftingManufacturer() == AntBleAssociation.MFR_SHIMANO) ? bleShiftingSourceName() : "Shifting";
+        mShiftResolvedColor = Graphics.COLOR_LT_GRAY;
+        mShiftResolvedFromAnt = false;
+
+        var manufacturer = mBleMgr != null ? mBleMgr.getShiftingManufacturer() : 0;
+        var antOnly = manufacturer == AntBleAssociation.MFR_SRAM || manufacturer == AntBleAssociation.MFR_CAMPAGNOLO;
+        var blePct = mBleMgr != null ? mBleMgr.getDi2BatteryPercent() : -1;
+        var blePreferred = !antOnly && mBleMgr != null && mBleMgr.shouldDisplayBleBattery(0);
+
+        if (blePreferred && blePct >= 0) {
+            mShiftResolvedText = blePct.format("%d") + "%";
+            mShiftResolvedColor = percentToColor(blePct);
+            mShiftResolvedName = bleShiftingSourceName();
+            return;
+        }
+
+        if (mShiftPartsCount > 0) {
+            var text = "";
+            for (var i = 0; i < mShiftPartsCount; i++) {
+                if (i > 0) { text += "/"; }
+                text += mShiftDisplayParts[i];
+            }
+            mShiftResolvedText = text;
+            mShiftResolvedColor = mShiftPartsColor;
+            mShiftResolvedName = activeAntShiftingName();
+            mShiftResolvedFromAnt = true;
+            return;
+        }
+
+        if (mShiftingListener != null && mShiftingListener.isConnected()) {
+            var count = mShiftingListener.getRawBatteryCount();
+            if (count > 0) {
+                var rawText = buildRawShiftParts(count, mShiftingListener);
+                if (!rawText.equals("--")) {
+                    mShiftResolvedText = rawText;
+                    mShiftResolvedColor = rawShiftColor(count, mShiftingListener);
+                    mShiftResolvedName = activeAntShiftingName();
+                    mShiftResolvedFromAnt = true;
+                    return;
+                }
+            }
+            var antStatus = mShiftingListener.getBatteryStatus();
+            if (batteryStatusToPercent(antStatus) >= 0) {
+                mShiftResolvedText = batteryStatusToString(antStatus);
+                mShiftResolvedColor = batteryStatusToColor(antStatus);
+                mShiftResolvedName = activeAntShiftingName();
+                mShiftResolvedFromAnt = true;
+                return;
+            }
+        }
+
+    }
+
+    private function rawShiftColor(count as Number, listener as MyShiftingListener) as Graphics.ColorValue {
+        var lowest = 101;
+        for (var i = 0; i < count && i < 4; i++) {
+            var pct = batteryStatusToPercent(rawStatusToAntPlus(listener.getRawBatteryStatus(i)));
+            if (pct >= 0 && pct < lowest) { lowest = pct; }
+        }
+        return lowest > 100 ? Graphics.COLOR_LT_GRAY : percentToColor(lowest);
+    }
+
+    private function activeAntShiftingName() as String {
+        if (mShiftingListener == null || !mShiftingListener.isConnected()) { return "Shifting"; }
+        return mBleMgr != null && mBleMgr.getShiftingManufacturer() == AntBleAssociation.MFR_SHIMANO ? "DI2" : "Shifting";
+    }
+
+    private function bleShiftingSourceName() as String {
+        // Prefer the linked Garmin sensor's custom name for the displayed row.
+        // The successful battery source remains available separately in debug.
+        var linked = categorySensorDisplayName(0);
+        if (!linked.equals("")) {
+            if ((mBleMgr != null && mBleMgr.getShiftingManufacturer() == AntBleAssociation.MFR_SHIMANO) && linked.find("DI2:") != 0) {
+                return "DI2:" + linked;
+            }
+            return linked;
+        }
+        if (mBleMgr != null) {
+            var source = mBleMgr.getBleSourceName(0);
+            if (!source.equals("")) { return source.find("DI2:") == 0 ? source : "DI2:" + source; }
+            var selected = mBleMgr.getPreferredDisplayName(0);
+            if (!selected.equals("")) { return selected.find("DI2:") == 0 ? selected : "DI2:" + selected; }
+        }
+        return "Di2";
+    }
+
 
 }
 
 class MyShiftingListener extends AntPlus.ShiftingListener {
     private const COMMON_BATTERY_PAGE = 0x52;
     private const MAX_BATTERIES = 4;
+    // Device-state callbacks proved unreliable (Edge reports CLOSED while data
+    // flows), so shifting counts as connected while broadcasts keep arriving.
+    private const BROADCAST_TIMEOUT_MS = 10000;
 
     private var mBatteryStatus as AntPlus.BatteryStatusValue;
-    private var mIsConnected as Boolean;
-    private var mDeviceState as Number;
+    private var mLastBroadcastMs as Number;
+    private var mManufacturerId as Number;
     private var mDeviceNumber as Number;
     private var mSerialNumber as Number;
     private var mRawMsgCount as Number;
@@ -1663,8 +1301,8 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
     function initialize() {
         ShiftingListener.initialize();
         mBatteryStatus = AntPlus.BATT_STATUS_INVALID;
-        mIsConnected = false;
-        mDeviceState = -1;
+        mLastBroadcastMs = 0;
+        mManufacturerId = 0;
         mDeviceNumber = 0;
         mSerialNumber = 0;
         mRawMsgCount = 0;
@@ -1680,7 +1318,7 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
     }
 
     function onShiftingUpdate(data as AntPlus.ShiftingStatus) as Void {
-        mIsConnected = true;
+        markBroadcast();
         if (data != null) {
             WatchUi.requestUpdate();
         }
@@ -1697,7 +1335,18 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
         var payload = msg.getPayload();
         if (Ant.MSG_ID_BROADCAST_DATA == msg.messageId) {
             mRawMsgCount++;
+            markBroadcast();
+            // DeviceState.deviceNumber can stay null for shifting; the broadcast carries it too.
+            var msgDeviceNumber = msg.deviceNumber;
+            if (mDeviceNumber <= 0 && msgDeviceNumber != null && msgDeviceNumber > 0) {
+                mDeviceNumber = msgDeviceNumber;
+            }
             var pageNum = (payload[0] & 0x7F);
+            // Common page 80: manufacturer ID in bytes 4-5 (getManufacturerInfo can stay null).
+            if (pageNum == 0x50 && payload.size() >= 6) {
+                var manufacturerId = (payload[4] & 0xFF) | ((payload[5] & 0xFF) << 8);
+                if (manufacturerId > 0 && manufacturerId != 0xFFFF) { mManufacturerId = manufacturerId; }
+            }
             // Common page 81 — 32-bit serial (often usable as match ID)
             if (pageNum == 0x51 && payload.size() >= 8) {
                 var sn = (payload[4] & 0xFF)
@@ -1722,6 +1371,7 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
                     case 3: mBatteryStatus = AntPlus.BATT_STATUS_OK; break;
                     case 4: mBatteryStatus = AntPlus.BATT_STATUS_LOW; break;
                     case 5: mBatteryStatus = AntPlus.BATT_STATUS_CRITICAL; break;
+                    default: mBatteryStatus = AntPlus.BATT_STATUS_INVALID; break;
                 }
 
                 if (battId < MAX_BATTERIES) {
@@ -1735,28 +1385,56 @@ class MyShiftingListener extends AntPlus.ShiftingListener {
     }
 
     function onDeviceStateUpdate(data as AntPlus.DeviceState) as Void {
-        if (data != null && data.state != null) {
-            mDeviceState = data.state as Number;
-            // DeviceState.deviceNumber is a field — do not use `has` (dict-only)
-            if (data.deviceNumber != null && (data.deviceNumber as Number) > 0) {
-                mDeviceNumber = data.deviceNumber as Number;
-            }
-            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED) {
-                mIsConnected = false;
-                mBatteryStatus = AntPlus.BATT_STATUS_INVALID;
-            } else if (data.state == AntPlus.DEVICE_STATE_SEARCHING || data.state == AntPlus.DEVICE_STATE_TRACKING) {
-                mIsConnected = (data.state == AntPlus.DEVICE_STATE_TRACKING);
-            }
+        if (data != null) {
+            applyDeviceNumber(data.deviceNumber);
             WatchUi.requestUpdate();
         }
     }
 
-    public function isConnected() as Boolean {
-        return mIsConnected;
+    // Device state only supplies the device number; connection comes from broadcasts.
+    function applyDeviceNumber(deviceNumber as Number?) as Void {
+        if (deviceNumber == null || deviceNumber <= 0) { return; }
+        if (mDeviceNumber > 0 && mDeviceNumber != deviceNumber) { clearIdentityAndBattery(); }
+        mDeviceNumber = deviceNumber;
     }
 
-    public function getDeviceState() as Number {
-        return mDeviceState;
+    protected function nowMs() as Number { return System.getTimer(); }
+
+    private function markBroadcast() as Void {
+        var now = nowMs();
+        mLastBroadcastMs = now == 0 ? 1 : now;
+    }
+
+    // Called from compute: after the timeout, drop data a different shifter must not inherit.
+    function expireIfSilent() as Void {
+        if (mLastBroadcastMs != 0 && !isConnected()) {
+            mLastBroadcastMs = 0;
+            clearIdentityAndBattery();
+        }
+    }
+
+    private function clearIdentityAndBattery() as Void {
+        clearBatteryData();
+        mSerialNumber = 0;
+        mManufacturerId = 0;
+    }
+
+    private function clearBatteryData() as Void {
+        mBatteryStatus = AntPlus.BATT_STATUS_INVALID;
+        mRawBattCount = 0;
+        mRawBattTotal = 0;
+        for (var i = 0; i < MAX_BATTERIES; i++) {
+            mRawBattVoltages[i] = -1.0f;
+            mRawBattStatuses[i] = -1;
+        }
+    }
+
+    public function isConnected() as Boolean {
+        return mLastBroadcastMs != 0 && nowMs() - mLastBroadcastMs < BROADCAST_TIMEOUT_MS;
+    }
+
+    public function getManufacturerId() as Number {
+        return mManufacturerId;
     }
 
     public function getDeviceNumber() as Number {
@@ -1799,7 +1477,8 @@ class MyBikeRadarListener extends AntPlus.BikeRadarListener {
 
     function onDeviceStateUpdate(data as AntPlus.DeviceState) as Void {
         if (data != null && data.state != null) {
-            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED) {
+            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED ||
+                    data.state == AntPlus.DEVICE_STATE_SEARCHING) {
                 mIsConnected = false;
                 mThreatCount = 0;
             } else if (data.state == AntPlus.DEVICE_STATE_TRACKING) {
@@ -1843,32 +1522,69 @@ class MyLightNetworkListener extends AntPlus.LightNetworkListener {
     }
 
     function onBikeLightUpdate(data as AntPlus.BikeLight) as Void {
-        var isHead = (data has :type && data.type == AntPlus.LIGHT_TYPE_HEADLIGHT);
-        var mode = (data has :mode) ? data.mode : null;
-        var lightIdx = (data has :identifier) ? data.identifier : null;
-        if (isHead) {
+        if (!(data has :type)) { return; }
+        var type = data.type as Number;
+        var mode = (data has :mode && data.mode instanceof Number) ? data.mode as Number : null;
+        var lightIdx = (data has :identifier && data.identifier instanceof Number)
+            ? data.identifier as Number : null;
+        updateLight(type, mode, lightIdx);
+    }
+
+    function updateLight(type as Number, mode as Number or Null,
+            lightIdx as Number or Null) as Void {
+        if (type == AntPlus.LIGHT_TYPE_HEADLIGHT) {
             mHasFront = true;
             mFrontMode = mode;
-            mFrontIndex = lightIdx;
-        } else {
+            if (lightIdx != null) { mFrontIndex = lightIdx; }
+        } else if (type == AntPlus.LIGHT_TYPE_TAILLIGHT) {
             mHasRear = true;
             mRearMode = mode;
-            mRearIndex = lightIdx;
+            if (lightIdx != null) { mRearIndex = lightIdx; }
+        } else {
+            return;
         }
         WatchUi.requestUpdate();
+    }
+
+    function syncNetworkSnapshot(formed as Boolean,
+            lights as Array<AntPlus.LightNetworkState>?) as Void {
+        if (!formed) {
+            resetLights();
+            return;
+        }
+        mNetworkFormed = true;
+        if (lights == null) { return; }
+        // The published SDK types this as an array of LightNetworkState enum
+        // values, not BikeLight records. It can confirm an empty network, but
+        // it cannot safely associate individual entries with front/rear IDs.
+        if (lights.size() == 0) {
+            resetLights();
+            mNetworkFormed = true;
+            return;
+        }
+        // CommonData.identifier is null for a single-component ANT profile.
+        // A one-entry light network plus exactly one typed BikeLight update
+        // makes component zero the unambiguous battery lookup slot.
+        if (lights.size() == 1 && mRearIndex == null && mFrontIndex == null) {
+            if (mHasRear && !mHasFront) { mRearIndex = 0; }
+            else if (mHasFront && !mHasRear) { mFrontIndex = 0; }
+        }
+    }
+
+    private function resetLights() as Void {
+        mHasRear = false; mHasFront = false;
+        mRearIndex = null; mFrontIndex = null;
+        mRearMode = null; mFrontMode = null;
+        mNetworkFormed = false;
     }
 
     function onLightNetworkStateUpdate(data as AntPlus.LightNetworkState) as Void {
         if (data == AntPlus.LIGHT_NETWORK_STATE_FORMED) {
             mNetworkFormed = true;
+        } else if (data == AntPlus.LIGHT_NETWORK_STATE_NOT_FORMED) {
+            resetLights();
         } else {
             mNetworkFormed = false;
-            mRearMode = null;
-            mFrontMode = null;
-            mRearIndex = null;
-            mFrontIndex = null;
-            mHasRear = false;
-            mHasFront = false;
         }
         WatchUi.requestUpdate();
     }
@@ -1927,11 +1643,13 @@ class MyLightNetworkListener extends AntPlus.LightNetworkListener {
 class MyBikePowerListener extends AntPlus.BikePowerListener {
     private var mIsConnected as Boolean;
     private var mDeviceNumber as Number;
+    private var mSerialNumber as Number;
 
     function initialize() {
         BikePowerListener.initialize();
         mIsConnected = false;
         mDeviceNumber = 0;
+        mSerialNumber = 0;
     }
 
     function onBikePowerUpdate(data as AntPlus.BikePowerData) as Void {
@@ -1942,13 +1660,29 @@ class MyBikePowerListener extends AntPlus.BikePowerListener {
         mIsConnected = true;
     }
 
+    function onMessage(msg as Ant.Message) as Void {
+        if (msg == null || msg.messageId != Ant.MSG_ID_BROADCAST_DATA) { return; }
+        var payload = msg.getPayload();
+        if (payload != null && payload.size() >= 8 && (payload[0] & 0x7F) == 0x51) {
+            var serial = (payload[4] & 0xFF)
+                | ((payload[5] & 0xFF) << 8)
+                | ((payload[6] & 0xFF) << 16)
+                | ((payload[7] & 0xFF) << 24);
+            if (serial > 0) { mSerialNumber = serial; }
+        }
+    }
+
     function onDeviceStateUpdate(data as AntPlus.DeviceState) as Void {
         if (data != null && data.state != null) {
             if (data.deviceNumber != null && (data.deviceNumber as Number) > 0) {
-                mDeviceNumber = data.deviceNumber as Number;
+                var newDeviceNumber = data.deviceNumber as Number;
+                if (mDeviceNumber > 0 && mDeviceNumber != newDeviceNumber) { mSerialNumber = 0; }
+                mDeviceNumber = newDeviceNumber;
             }
-            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED) {
+            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED ||
+                    data.state == AntPlus.DEVICE_STATE_SEARCHING) {
                 mIsConnected = false;
+                if (data.state == AntPlus.DEVICE_STATE_SEARCHING) { mSerialNumber = 0; }
             } else if (data.state == AntPlus.DEVICE_STATE_TRACKING) {
                 mIsConnected = true;
             }
@@ -1961,6 +1695,10 @@ class MyBikePowerListener extends AntPlus.BikePowerListener {
 
     public function getDeviceNumber() as Number {
         return mDeviceNumber;
+    }
+
+    public function getSerialNumber() as Number {
+        return mSerialNumber;
     }
 }
 
@@ -1978,7 +1716,8 @@ class MyBikeCadenceListener extends AntPlus.BikeCadenceListener {
 
     function onDeviceStateUpdate(data as AntPlus.DeviceState) as Void {
         if (data != null && data.state != null) {
-            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED) {
+            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED ||
+                    data.state == AntPlus.DEVICE_STATE_SEARCHING) {
                 mIsConnected = false;
             } else if (data.state == AntPlus.DEVICE_STATE_TRACKING) {
                 mIsConnected = true;
@@ -2003,7 +1742,8 @@ class MyBikeSpeedListener extends AntPlus.BikeSpeedListener {
 
     function onDeviceStateUpdate(data as AntPlus.DeviceState) as Void {
         if (data != null && data.state != null) {
-            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED) {
+            if (data.state == AntPlus.DEVICE_STATE_DEAD || data.state == AntPlus.DEVICE_STATE_CLOSED ||
+                    data.state == AntPlus.DEVICE_STATE_SEARCHING) {
                 mIsConnected = false;
             } else if (data.state == AntPlus.DEVICE_STATE_TRACKING) {
                 mIsConnected = true;
